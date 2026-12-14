@@ -1,0 +1,1102 @@
+openapi: 3.0.3
+info:
+  title: Multi-Tenant LLM Gateway API
+  version: 0.1.0
+  description: |
+    An OpenAI-compatible gateway that routes requests across multiple LLM providers with
+    automatic failover, per-tenant rate limiting, semantic caching and an AI incident analyzer.
+
+    **Two planes**
+    - Gateway plane (`/v1/*`): used by tenant applications, authenticated with a tenant API key.
+    - Admin plane (`/admin/*`): used by operators, authenticated with an admin token.
+
+    **Conventions**
+    - Every response carries `X-Request-Id`. Quote it when reporting problems.
+    - Errors always use the `Error` schema below.
+    - Rate limits are enforced per tenant on requests per minute (RPM) and tokens per minute (TPM).
+    - Streaming responses use Server-Sent Events. Failover is only possible before the first token is sent.
+servers:
+  - url: http://localhost:8080
+    description: Local development
+tags:
+  - name: Gateway
+    description: OpenAI-compatible endpoints used by tenant applications
+  - name: Tenants
+    description: Tenant and API key management
+  - name: Providers
+    description: Provider configuration and health
+  - name: Incidents
+    description: AI incident analysis over gateway telemetry
+
+paths:
+  /v1/chat/completions:
+    post:
+      tags: [Gateway]
+      operationId: createChatCompletion
+      summary: Create a chat completion
+      description: |
+        Routes the request to the best healthy provider. Checks, in order: authentication,
+        validation, rate limits, semantic cache, provider call (with failover).
+        Set `stream: true` to receive Server-Sent Events.
+      security:
+        - tenantApiKey: []
+      parameters:
+        - $ref: '#/components/parameters/CacheControl'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChatCompletionRequest'
+            example:
+              model: default-small
+              messages:
+                - role: system
+                  content: You are a concise assistant.
+                - role: user
+                  content: Explain circuit breakers in one sentence.
+              temperature: 0
+              max_tokens: 100
+              stream: false
+      responses:
+        '200':
+          description: Completion returned (from cache or from a provider)
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+            X-Cache:
+              $ref: '#/components/headers/XCache'
+            X-Cache-Similarity:
+              $ref: '#/components/headers/XCacheSimilarity'
+            X-Gateway-Provider:
+              $ref: '#/components/headers/XGatewayProvider'
+            X-Gateway-Failovers:
+              $ref: '#/components/headers/XGatewayFailovers'
+            X-RateLimit-Limit-Requests:
+              $ref: '#/components/headers/XRateLimitLimitRequests'
+            X-RateLimit-Remaining-Requests:
+              $ref: '#/components/headers/XRateLimitRemainingRequests'
+            X-RateLimit-Limit-Tokens:
+              $ref: '#/components/headers/XRateLimitLimitTokens'
+            X-RateLimit-Remaining-Tokens:
+              $ref: '#/components/headers/XRateLimitRemainingTokens'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChatCompletionResponse'
+            text/event-stream:
+              schema:
+                type: string
+                description: |
+                  Server-Sent Events. Each event is `data: <ChatCompletionChunk JSON>` followed by a blank line.
+                  The stream ends with `data: [DONE]`. If the provider fails after the first token, the stream
+                  ends with an event whose payload is an `Error` object.
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '502': { $ref: '#/components/responses/BadGateway' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '504': { $ref: '#/components/responses/GatewayTimeout' }
+
+  /v1/embeddings:
+    post:
+      tags: [Gateway]
+      operationId: createEmbeddings
+      summary: Create embeddings
+      security:
+        - tenantApiKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EmbeddingsRequest'
+      responses:
+        '200':
+          description: Embeddings returned
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EmbeddingsResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '502': { $ref: '#/components/responses/BadGateway' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+
+  /admin/tenants:
+    post:
+      tags: [Tenants]
+      operationId: createTenant
+      summary: Create a tenant
+      security:
+        - adminToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TenantCreate'
+      responses:
+        '201':
+          description: Tenant created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Tenant'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    get:
+      tags: [Tenants]
+      operationId: listTenants
+      summary: List tenants
+      security:
+        - adminToken: []
+      parameters:
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+        - name: cursor
+          in: query
+          description: Opaque cursor returned as `nextCursor` by the previous page
+          schema: { type: string }
+      responses:
+        '200':
+          description: A page of tenants
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Tenant'
+                  nextCursor:
+                    type: string
+                    nullable: true
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /admin/tenants/{tenantId}:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+    get:
+      tags: [Tenants]
+      operationId: getTenant
+      summary: Get a tenant
+      security:
+        - adminToken: []
+      responses:
+        '200':
+          description: The tenant
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Tenant'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      tags: [Tenants]
+      operationId: updateTenant
+      summary: Update plan, limits or budget
+      security:
+        - adminToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TenantUpdate'
+      responses:
+        '200':
+          description: Updated tenant. New limits apply within about 60 seconds.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Tenant'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /admin/tenants/{tenantId}/usage:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+    get:
+      tags: [Tenants]
+      operationId: getTenantUsage
+      summary: Usage and cost report for a tenant
+      security:
+        - adminToken: []
+      parameters:
+        - name: from
+          in: query
+          required: true
+          schema: { type: string, format: date-time }
+        - name: to
+          in: query
+          required: true
+          schema: { type: string, format: date-time }
+        - name: groupBy
+          in: query
+          schema: { type: string, enum: [hour, day], default: day }
+      responses:
+        '200':
+          description: Usage report
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UsageReport'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /admin/tenants/{tenantId}/keys:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+    post:
+      tags: [Tenants]
+      operationId: createApiKey
+      summary: Create an API key
+      description: The full key is returned once. Only a hash is stored, so it cannot be retrieved again.
+      security:
+        - adminToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ApiKeyCreate'
+      responses:
+        '201':
+          description: Key created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiKeyCreated'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    get:
+      tags: [Tenants]
+      operationId: listApiKeys
+      summary: List API keys (without secrets)
+      security:
+        - adminToken: []
+      responses:
+        '200':
+          description: Keys for the tenant
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/ApiKey'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /admin/tenants/{tenantId}/keys/{keyId}:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - name: keyId
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    delete:
+      tags: [Tenants]
+      operationId: revokeApiKey
+      summary: Revoke an API key
+      description: Takes effect within the auth cache TTL (default 60 seconds).
+      security:
+        - adminToken: []
+      responses:
+        '204':
+          description: Key revoked
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /admin/providers:
+    get:
+      tags: [Providers]
+      operationId: listProviders
+      summary: List configured providers
+      security:
+        - adminToken: []
+      responses:
+        '200':
+          description: Providers
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Provider'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /admin/providers/{providerId}:
+    parameters:
+      - name: providerId
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    patch:
+      tags: [Providers]
+      operationId: updateProvider
+      summary: Enable, disable or reprioritize a provider
+      security:
+        - adminToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ProviderUpdate'
+      responses:
+        '200':
+          description: Updated provider
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Provider'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /admin/health/providers:
+    get:
+      tags: [Providers]
+      operationId: getProviderHealth
+      summary: Live health and circuit breaker state per provider
+      security:
+        - adminToken: []
+      responses:
+        '200':
+          description: Health per provider
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/ProviderHealth'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /admin/incidents/analyze:
+    post:
+      tags: [Incidents]
+      operationId: analyzeIncident
+      summary: Analyze a time window
+      description: |
+        Combines aggregated metrics with the closest log digests and runbooks (RAG) and asks an LLM for a
+        grounded explanation. Read-only: the analyzer never changes configuration. Every claim must carry a citation.
+      security:
+        - adminToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/IncidentAnalyzeRequest'
+      responses:
+        '200':
+          description: Analysis
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IncidentAnalysis'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+
+  /admin/incidents/ask:
+    post:
+      tags: [Incidents]
+      operationId: askAboutGateway
+      summary: Ask a free-form question about gateway behavior
+      security:
+        - adminToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AskRequest'
+      responses:
+        '200':
+          description: Answer with citations
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AskResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+
+components:
+  securitySchemes:
+    tenantApiKey:
+      type: http
+      scheme: bearer
+      bearerFormat: API key
+      description: 'Tenant API key sent as `Authorization: Bearer lgk_live_...`'
+    adminToken:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Operator token for the admin plane
+
+  parameters:
+    TenantId:
+      name: tenantId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    CacheControl:
+      name: Cache-Control
+      in: header
+      required: false
+      description: Send `no-cache` to bypass the semantic cache for this request.
+      schema:
+        type: string
+        enum: [no-cache]
+
+  headers:
+    XRequestId:
+      description: Unique id for this request
+      schema: { type: string }
+    XCache:
+      description: Whether the response came from the semantic cache
+      schema: { type: string, enum: [HIT, MISS, BYPASS] }
+    XCacheSimilarity:
+      description: Cosine similarity of the matched cache entry (only on HIT)
+      schema: { type: number, format: float }
+    XGatewayProvider:
+      description: Provider that produced the response (absent on cache HIT)
+      schema: { type: string }
+    XGatewayFailovers:
+      description: Number of providers that failed before this one succeeded
+      schema: { type: integer }
+    XRateLimitLimitRequests:
+      description: Requests per minute allowed for the tenant
+      schema: { type: integer }
+    XRateLimitRemainingRequests:
+      description: Requests remaining in the current window
+      schema: { type: integer }
+    XRateLimitLimitTokens:
+      description: Tokens per minute allowed for the tenant
+      schema: { type: integer }
+    XRateLimitRemainingTokens:
+      description: Tokens remaining in the current window
+      schema: { type: integer }
+    RetryAfter:
+      description: Seconds to wait before retrying
+      schema: { type: integer }
+
+  responses:
+    BadRequest:
+      description: Malformed or invalid request
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example:
+            error:
+              type: invalid_request
+              message: messages must contain at least one item
+              request_id: req_01HZX
+    Unauthorized:
+      description: Missing, invalid or revoked credentials
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example:
+            error:
+              type: authentication_error
+              message: Invalid API key
+              request_id: req_01HZX
+    Forbidden:
+      description: Authenticated but not allowed (for example, model not enabled for this tenant)
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    NotFound:
+      description: Resource not found
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    PayloadTooLarge:
+      description: Request body exceeds the configured limit
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    RateLimited:
+      description: Request or token limit exceeded, or monthly budget exhausted
+      headers:
+        Retry-After:
+          $ref: '#/components/headers/RetryAfter'
+        X-Request-Id:
+          $ref: '#/components/headers/XRequestId'
+        X-RateLimit-Limit-Requests:
+          $ref: '#/components/headers/XRateLimitLimitRequests'
+        X-RateLimit-Remaining-Requests:
+          $ref: '#/components/headers/XRateLimitRemainingRequests'
+        X-RateLimit-Limit-Tokens:
+          $ref: '#/components/headers/XRateLimitLimitTokens'
+        X-RateLimit-Remaining-Tokens:
+          $ref: '#/components/headers/XRateLimitRemainingTokens'
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example:
+            error:
+              type: rate_limit_exceeded
+              message: Request limit reached for this tenant
+              request_id: req_01HZX
+              retry_after_seconds: 12
+    InternalError:
+      description: Unexpected gateway error
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    BadGateway:
+      description: Provider returned an invalid response or a non-retryable error
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    ServiceUnavailable:
+      description: No healthy provider is available, or a dependency is down
+      headers:
+        Retry-After:
+          $ref: '#/components/headers/RetryAfter'
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example:
+            error:
+              type: provider_unavailable
+              message: All providers for this model are currently unavailable
+              request_id: req_01HZX
+              retry_after_seconds: 30
+    GatewayTimeout:
+      description: Provider did not respond within the request deadline
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [type, message, request_id]
+          properties:
+            type:
+              type: string
+              enum:
+                - invalid_request
+                - authentication_error
+                - permission_denied
+                - not_found
+                - payload_too_large
+                - rate_limit_exceeded
+                - quota_exceeded
+                - provider_error
+                - provider_unavailable
+                - upstream_timeout
+                - internal_error
+            message:
+              type: string
+            code:
+              type: string
+              nullable: true
+              description: Optional machine-readable sub-code
+            request_id:
+              type: string
+            retry_after_seconds:
+              type: integer
+              nullable: true
+
+    ChatMessage:
+      type: object
+      required: [role, content]
+      properties:
+        role:
+          type: string
+          enum: [system, user, assistant]
+        content:
+          type: string
+
+    ChatCompletionRequest:
+      type: object
+      required: [model, messages]
+      properties:
+        model:
+          type: string
+          description: Logical model alias. The gateway maps it to a concrete model per provider.
+          example: default-small
+        messages:
+          type: array
+          minItems: 1
+          maxItems: 200
+          items:
+            $ref: '#/components/schemas/ChatMessage'
+        temperature:
+          type: number
+          minimum: 0
+          maximum: 2
+          default: 1
+          description: Responses are only cached when temperature is at or below the gateway cache limit (default 0.3).
+        top_p:
+          type: number
+          minimum: 0
+          maximum: 1
+        max_tokens:
+          type: integer
+          minimum: 1
+          description: Capped by the tenant plan. Used to estimate tokens for rate limiting.
+        stream:
+          type: boolean
+          default: false
+        user:
+          type: string
+          maxLength: 128
+          description: Optional end-user identifier for tracing. It does not affect tenant identity.
+
+    ChatCompletionResponse:
+      type: object
+      required: [id, object, created, model, choices, usage]
+      properties:
+        id:
+          type: string
+        object:
+          type: string
+          enum: [chat.completion]
+        created:
+          type: integer
+          description: Unix timestamp in seconds
+        model:
+          type: string
+        choices:
+          type: array
+          items:
+            type: object
+            required: [index, message, finish_reason]
+            properties:
+              index:
+                type: integer
+              message:
+                $ref: '#/components/schemas/ChatMessage'
+              finish_reason:
+                type: string
+                enum: [stop, length, content_filter]
+        usage:
+          $ref: '#/components/schemas/Usage'
+
+    ChatCompletionChunk:
+      type: object
+      required: [id, object, created, model, choices]
+      properties:
+        id:
+          type: string
+        object:
+          type: string
+          enum: [chat.completion.chunk]
+        created:
+          type: integer
+        model:
+          type: string
+        choices:
+          type: array
+          items:
+            type: object
+            properties:
+              index:
+                type: integer
+              delta:
+                type: object
+                properties:
+                  role:
+                    type: string
+                  content:
+                    type: string
+              finish_reason:
+                type: string
+                nullable: true
+        usage:
+          allOf:
+            - $ref: '#/components/schemas/Usage'
+          nullable: true
+          description: Present only on the final chunk
+
+    Usage:
+      type: object
+      required: [prompt_tokens, completion_tokens, total_tokens]
+      properties:
+        prompt_tokens:
+          type: integer
+        completion_tokens:
+          type: integer
+        total_tokens:
+          type: integer
+
+    EmbeddingsRequest:
+      type: object
+      required: [model, input]
+      properties:
+        model:
+          type: string
+        input:
+          oneOf:
+            - type: string
+            - type: array
+              minItems: 1
+              maxItems: 128
+              items:
+                type: string
+
+    EmbeddingsResponse:
+      type: object
+      required: [object, data, model, usage]
+      properties:
+        object:
+          type: string
+          enum: [list]
+        data:
+          type: array
+          items:
+            type: object
+            required: [object, index, embedding]
+            properties:
+              object:
+                type: string
+                enum: [embedding]
+              index:
+                type: integer
+              embedding:
+                type: array
+                items:
+                  type: number
+                  format: float
+        model:
+          type: string
+        usage:
+          type: object
+          properties:
+            prompt_tokens:
+              type: integer
+            total_tokens:
+              type: integer
+
+    Tenant:
+      type: object
+      required: [id, name, plan, rpmLimit, tpmLimit, createdAt]
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        plan:
+          type: string
+          enum: [free, pro, enterprise]
+        rpmLimit:
+          type: integer
+        tpmLimit:
+          type: integer
+        monthlyTokenBudget:
+          type: integer
+          format: int64
+          nullable: true
+          description: Null means unlimited
+        createdAt:
+          type: string
+          format: date-time
+
+    TenantCreate:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 100
+        plan:
+          type: string
+          enum: [free, pro, enterprise]
+          default: free
+        rpmLimit:
+          type: integer
+          minimum: 1
+        tpmLimit:
+          type: integer
+          minimum: 1
+        monthlyTokenBudget:
+          type: integer
+          format: int64
+          nullable: true
+
+    TenantUpdate:
+      type: object
+      minProperties: 1
+      properties:
+        plan:
+          type: string
+          enum: [free, pro, enterprise]
+        rpmLimit:
+          type: integer
+          minimum: 1
+        tpmLimit:
+          type: integer
+          minimum: 1
+        monthlyTokenBudget:
+          type: integer
+          format: int64
+          nullable: true
+
+    ApiKeyCreate:
+      type: object
+      required: [label]
+      properties:
+        label:
+          type: string
+          maxLength: 100
+
+    ApiKey:
+      type: object
+      required: [id, tenantId, prefix, active, createdAt]
+      properties:
+        id:
+          type: string
+          format: uuid
+        tenantId:
+          type: string
+          format: uuid
+        label:
+          type: string
+        prefix:
+          type: string
+          description: First characters of the key, for identification only
+          example: lgk_live_a1b2
+        active:
+          type: boolean
+        createdAt:
+          type: string
+          format: date-time
+        lastUsedAt:
+          type: string
+          format: date-time
+          nullable: true
+
+    ApiKeyCreated:
+      allOf:
+        - $ref: '#/components/schemas/ApiKey'
+        - type: object
+          required: [key]
+          properties:
+            key:
+              type: string
+              description: The full secret key. Shown once.
+
+    Provider:
+      type: object
+      required: [id, name, priority, enabled]
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+          example: openai
+        priority:
+          type: integer
+          description: Lower number is tried first
+        enabled:
+          type: boolean
+        costPer1kInput:
+          type: number
+          nullable: true
+        costPer1kOutput:
+          type: number
+          nullable: true
+        circuitState:
+          type: string
+          enum: [CLOSED, OPEN, HALF_OPEN]
+
+    ProviderUpdate:
+      type: object
+      minProperties: 1
+      properties:
+        priority:
+          type: integer
+        enabled:
+          type: boolean
+        costPer1kInput:
+          type: number
+        costPer1kOutput:
+          type: number
+
+    ProviderHealth:
+      type: object
+      required: [provider, status, circuitState]
+      properties:
+        provider:
+          type: string
+        status:
+          type: string
+          enum: [UP, DEGRADED, DOWN]
+        circuitState:
+          type: string
+          enum: [CLOSED, OPEN, HALF_OPEN]
+        errorRate1m:
+          type: number
+          description: Fraction of failed calls in the last minute
+        p95LatencyMs:
+          type: integer
+        lastCheckedAt:
+          type: string
+          format: date-time
+        lastError:
+          type: string
+          nullable: true
+
+    UsageReport:
+      type: object
+      required: [tenantId, from, to, totals, buckets]
+      properties:
+        tenantId:
+          type: string
+          format: uuid
+        from:
+          type: string
+          format: date-time
+        to:
+          type: string
+          format: date-time
+        totals:
+          type: object
+          properties:
+            requests:
+              type: integer
+              format: int64
+            inputTokens:
+              type: integer
+              format: int64
+            outputTokens:
+              type: integer
+              format: int64
+            cacheHitRatio:
+              type: number
+            failovers:
+              type: integer
+              format: int64
+            estimatedCostUsd:
+              type: number
+        buckets:
+          type: array
+          items:
+            type: object
+            properties:
+              start:
+                type: string
+                format: date-time
+              requests:
+                type: integer
+              tokens:
+                type: integer
+                format: int64
+              p95LatencyMs:
+                type: integer
+
+    IncidentAnalyzeRequest:
+      type: object
+      required: [from, to]
+      properties:
+        from:
+          type: string
+          format: date-time
+        to:
+          type: string
+          format: date-time
+        tenantId:
+          type: string
+          format: uuid
+          description: Optional filter
+        provider:
+          type: string
+          description: Optional filter
+
+    Citation:
+      type: object
+      required: [type, reference]
+      properties:
+        type:
+          type: string
+          enum: [metric, log_digest, runbook]
+        reference:
+          type: string
+          description: Metric name, digest id or runbook path
+        excerpt:
+          type: string
+
+    IncidentAnalysis:
+      type: object
+      required: [summary, probableCause, confidence, evidence, recommendedActions]
+      properties:
+        summary:
+          type: string
+        probableCause:
+          type: string
+        confidence:
+          type: string
+          enum: [low, medium, high]
+        evidence:
+          type: array
+          items:
+            $ref: '#/components/schemas/Citation'
+        recommendedActions:
+          type: array
+          items:
+            type: string
+        windowFrom:
+          type: string
+          format: date-time
+        windowTo:
+          type: string
+          format: date-time
+        generatedAt:
+          type: string
+          format: date-time
+
+    AskRequest:
+      type: object
+      required: [question]
+      properties:
+        question:
+          type: string
+          maxLength: 1000
+        from:
+          type: string
+          format: date-time
+        to:
+          type: string
+          format: date-time
+
+    AskResponse:
+      type: object
+      required: [answer, citations]
+      properties:
+        answer:
+          type: string
+        citations:
+          type: array
+          items:
+            $ref: '#/components/schemas/Citation'
