@@ -30,6 +30,9 @@ public class Provider {
     @Builder.Default
     private Boolean enabled = true;
 
+    @Column(name = "base_url", nullable = false, length = 255)
+    private String baseUrl;
+
     @Column(name = "cost_per_1k_input", precision = 10, scale = 6)
     @Builder.Default
     private BigDecimal costPer1kInput = BigDecimal.ZERO;
