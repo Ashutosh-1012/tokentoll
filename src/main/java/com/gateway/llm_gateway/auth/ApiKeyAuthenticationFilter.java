@@ -34,7 +34,8 @@ public class ApiKeyAuthenticationFilter extends OncePerRequestFilter {
     @Override
     protected boolean shouldNotFilter(HttpServletRequest request) {
         String path = request.getRequestURI();
-        return path.startsWith("/actuator") || path.equals("/error");
+        // Public endpoints and /admin/** (handled separately by AdminTokenAuthenticationFilter)
+        return path.startsWith("/actuator") || path.startsWith("/admin") || path.equals("/error");
     }
 
     @Override

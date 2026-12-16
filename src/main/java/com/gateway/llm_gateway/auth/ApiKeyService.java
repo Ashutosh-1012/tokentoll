@@ -70,6 +70,15 @@ public class ApiKeyService {
     }
 
     /**
+     * Immediately invalidates a revoked key from the local auth cache.
+     */
+    public void evictByHash(String keyHash) {
+        if (keyHash != null) {
+            validKeyCache.invalidate(keyHash);
+        }
+    }
+
+    /**
      * Compute SHA-256 hash of API key.
      */
     public String hashKey(String rawKey) {
