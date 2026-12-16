@@ -9,23 +9,31 @@ import com.gateway.llm_gateway.dto.Choice;
 import com.gateway.llm_gateway.dto.Usage;
 import com.gateway.llm_gateway.provider.ProviderAdapter;
 import com.gateway.llm_gateway.provider.ProviderException;
+import com.gateway.llm_gateway.provider.ProviderException.ErrorCategory;
+import com.gateway.llm_gateway.provider.StreamTarget;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatusCode;
 import org.springframework.http.MediaType;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.RestClient;
-import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 
 /**
- * Adapter for OpenAI's /v1/chat/completions endpoint (sync + SSE streaming).
+ * Adapter for OpenAI's /v1/chat/completions API.
+ *
+ * Phase 3 upgrades:
+ * - Accepts explicit upstreamModel resolved by ModelAliasResolver.
+ * - Extracts Retry-After header on 429 responses for provider backoff.
+ * - Uses StreamTarget so pre-first-chunk errors propagate to ProviderRouter
+ *   for transparent failover, while mid-stream errors emit an SSE error event.
  */
 @Component
 @Slf4j
@@ -53,24 +61,17 @@ public class OpenAiProviderAdapter implements ProviderAdapter {
     }
 
     @Override
-    public ChatCompletionResponse complete(ChatCompletionRequest request) {
+    public ChatCompletionResponse complete(ChatCompletionRequest request, String upstreamModel) {
         String apiKey = properties.getProviders().getOpenai().getApiKey();
         String baseUrl = properties.getProviders().getOpenai().getBaseUrl();
 
         if (apiKey == null || apiKey.isBlank()) {
             throw new ProviderException(PROVIDER_ID, 401,
-                    "OpenAI API key is not configured. Set OPENAI_API_KEY environment variable.");
+                    "OpenAI API key is not configured. Set OPENAI_API_KEY environment variable.",
+                    ErrorCategory.AUTH_CONFIG, null, null);
         }
 
-        OpenAiRequest openAiRequest = OpenAiRequest.builder()
-                .model(resolveModel(request.getModel()))
-                .messages(request.getMessages())
-                .temperature(request.getTemperature())
-                .topP(request.getTopP())
-                .maxTokens(request.getMaxTokens())
-                .stream(false)
-                .user(request.getUser())
-                .build();
+        OpenAiRequest openAiRequest = buildRequest(request, upstreamModel, false);
 
         try {
             OpenAiResponse openAiResponse = restClient.post()
@@ -79,44 +80,40 @@ public class OpenAiProviderAdapter implements ProviderAdapter {
                     .contentType(MediaType.APPLICATION_JSON)
                     .body(openAiRequest)
                     .retrieve()
-                    .onStatus(HttpStatusCode::is4xxClientError, (req, resp) -> {
-                        throw new ProviderException(PROVIDER_ID, resp.getStatusCode().value(),
-                                "OpenAI client error: " + resp.getStatusCode());
-                    })
-                    .onStatus(HttpStatusCode::is5xxServerError, (req, resp) -> {
-                        throw new ProviderException(PROVIDER_ID, resp.getStatusCode().value(),
-                                "OpenAI server error: " + resp.getStatusCode());
+                    .onStatus(HttpStatusCode::isError, (req, resp) -> {
+                        int code = resp.getStatusCode().value();
+                        Integer retryAfter = parseRetryAfter(resp.getHeaders().getFirst(HttpHeaders.RETRY_AFTER));
+                        throw new ProviderException(PROVIDER_ID, code,
+                                "OpenAI returned HTTP " + code,
+                                ProviderException.categorize(code), retryAfter, null);
                     })
                     .body(OpenAiResponse.class);
 
+            if (openAiResponse == null || openAiResponse.getChoices() == null || openAiResponse.getChoices().isEmpty()) {
+                throw new ProviderException(PROVIDER_ID, 502, "OpenAI returned empty response");
+            }
+
             return mapToGatewayResponse(openAiResponse, request.getModel());
+
         } catch (ProviderException e) {
             throw e;
         } catch (Exception e) {
-            throw new ProviderException(PROVIDER_ID, 503, "OpenAI unreachable: " + e.getMessage(), e);
+            throw mapTransportException(e);
         }
     }
 
     @Override
-    public void stream(ChatCompletionRequest request, SseEmitter emitter) {
+    public void stream(ChatCompletionRequest request, String upstreamModel, StreamTarget target) {
         String apiKey = properties.getProviders().getOpenai().getApiKey();
         String baseUrl = properties.getProviders().getOpenai().getBaseUrl();
 
         if (apiKey == null || apiKey.isBlank()) {
-            emitter.completeWithError(new ProviderException(PROVIDER_ID, 401,
-                    "OpenAI API key is not configured. Set OPENAI_API_KEY environment variable."));
-            return;
+            throw new ProviderException(PROVIDER_ID, 401,
+                    "OpenAI API key is not configured. Set OPENAI_API_KEY environment variable.",
+                    ErrorCategory.AUTH_CONFIG, null, null);
         }
 
-        OpenAiRequest openAiRequest = OpenAiRequest.builder()
-                .model(resolveModel(request.getModel()))
-                .messages(request.getMessages())
-                .temperature(request.getTemperature())
-                .topP(request.getTopP())
-                .maxTokens(request.getMaxTokens())
-                .stream(true)
-                .user(request.getUser())
-                .build();
+        OpenAiRequest openAiRequest = buildRequest(request, upstreamModel, true);
 
         try {
             restClient.post()
@@ -127,44 +124,60 @@ public class OpenAiProviderAdapter implements ProviderAdapter {
                     .body(openAiRequest)
                     .exchange((req, resp) -> {
                         if (resp.getStatusCode().isError()) {
-                            throw new ProviderException(PROVIDER_ID, resp.getStatusCode().value(),
-                                    "OpenAI streaming error: " + resp.getStatusCode());
+                            int code = resp.getStatusCode().value();
+                            Integer retryAfter = parseRetryAfter(resp.getHeaders().getFirst(HttpHeaders.RETRY_AFTER));
+                            throw new ProviderException(PROVIDER_ID, code,
+                                    "OpenAI streaming error HTTP " + code,
+                                    ProviderException.categorize(code), retryAfter, null);
                         }
-                        processStreamResponse(resp.getBody(), emitter);
+                        processStreamResponse(resp.getBody(), target);
                         return null;
                     });
         } catch (ProviderException e) {
-            emitter.completeWithError(e);
+            if (target.hasSentFirstChunk()) {
+                target.failMidStream(e.getMessage());
+                return;
+            }
+            throw e;
         } catch (Exception e) {
-            emitter.completeWithError(
-                    new ProviderException(PROVIDER_ID, 503, "OpenAI stream failed: " + e.getMessage(), e));
+            ProviderException mapped = mapTransportException(e);
+            if (target.hasSentFirstChunk()) {
+                target.failMidStream(mapped.getMessage());
+                return;
+            }
+            throw mapped;
         }
     }
 
-    private void processStreamResponse(InputStream inputStream, SseEmitter emitter) {
+    private void processStreamResponse(InputStream inputStream, StreamTarget target) {
         try (BufferedReader reader = new BufferedReader(
                 new InputStreamReader(inputStream, StandardCharsets.UTF_8))) {
 
             String line;
             while ((line = reader.readLine()) != null) {
+                if (target.isClientDisconnected()) {
+                    log.info("Stopping OpenAI stream read: client disconnected");
+                    return;
+                }
                 if (!line.startsWith(DATA_PREFIX)) {
                     continue;
                 }
 
                 String data = line.substring(DATA_PREFIX.length()).trim();
                 if (DONE_SIGNAL.equals(data)) {
-                    emitter.send(SseEmitter.event().data("[DONE]"));
-                    emitter.complete();
+                    target.complete();
                     return;
                 }
 
                 try {
-                    OpenAiResponse.OpenAiChoice choice = objectMapper
-                            .readValue(data, OpenAiResponse.class)
-                            .getChoices().get(0);
+                    OpenAiResponse chunk = objectMapper.readValue(data, OpenAiResponse.class);
+                    if (chunk.getChoices() == null || chunk.getChoices().isEmpty()) {
+                        continue;
+                    }
+                    OpenAiResponse.OpenAiChoice choice = chunk.getChoices().get(0);
                     String delta = choice.getDelta() != null ? choice.getDelta().getContent() : null;
                     if (delta != null) {
-                        emitter.send(SseEmitter.event().data(delta));
+                        target.sendChunk(delta);
                     }
                 } catch (IOException ioEx) {
                     throw ioEx;
@@ -172,11 +185,19 @@ public class OpenAiProviderAdapter implements ProviderAdapter {
                     log.warn("Could not parse OpenAI stream chunk: {}", data);
                 }
             }
-            emitter.complete();
+            target.complete();
         } catch (IOException ioEx) {
-            // Closing InputStream via try-with-resources aborts upstream HTTP call on client disconnect
-            log.info("Client disconnected during OpenAI stream: {}", ioEx.getMessage());
-            emitter.completeWithError(ioEx);
+            if (target.isClientDisconnected()) {
+                log.info("Client disconnected during OpenAI stream: {}", ioEx.getMessage());
+                return;
+            }
+            if (target.hasSentFirstChunk()) {
+                target.failMidStream("OpenAI stream interrupted: " + ioEx.getMessage());
+            } else {
+                throw new ProviderException(PROVIDER_ID, 502,
+                        "OpenAI stream failed before first chunk: " + ioEx.getMessage(),
+                        ErrorCategory.SERVER_ERROR, null, ioEx);
+            }
         }
     }
 
@@ -194,27 +215,61 @@ public class OpenAiProviderAdapter implements ProviderAdapter {
                     .toBodilessEntity();
             return true;
         } catch (Exception e) {
-            log.warn("OpenAI health check failed: {}", e.getMessage());
+            log.debug("OpenAI health check failed: {}", e.getMessage());
             return false;
         }
     }
 
-    private String resolveModel(String requestedModel) {
-        return switch (requestedModel) {
-            case "default-small" -> properties.getProviders().getOpenai().getDefaultModel();
-            case "default-large" -> "gpt-4o";
-            default -> requestedModel;
-        };
+    private OpenAiRequest buildRequest(ChatCompletionRequest request, String upstreamModel, boolean stream) {
+        String model = (upstreamModel == null || upstreamModel.isBlank())
+                ? properties.getProviders().getOpenai().getDefaultModel()
+                : upstreamModel;
+        return OpenAiRequest.builder()
+                .model(model)
+                .messages(request.getMessages())
+                .temperature(request.getTemperature())
+                .topP(request.getTopP())
+                .maxTokens(request.getMaxTokens())
+                .stream(stream)
+                .user(request.getUser())
+                .build();
+    }
+
+    private ProviderException mapTransportException(Exception e) {
+        Throwable cause = e;
+        while (cause != null) {
+            if (cause instanceof SocketTimeoutException) {
+                return new ProviderException(PROVIDER_ID, 504,
+                        "OpenAI request timed out: " + cause.getMessage(),
+                        ErrorCategory.TIMEOUT, null, e);
+            }
+            cause = cause.getCause();
+        }
+        return new ProviderException(PROVIDER_ID, 503,
+                "OpenAI unreachable: " + e.getMessage(),
+                ErrorCategory.SERVER_ERROR, null, e);
+    }
+
+    private Integer parseRetryAfter(String header) {
+        if (header == null || header.isBlank()) {
+            return null;
+        }
+        try {
+            return Integer.parseInt(header.trim());
+        } catch (NumberFormatException ignored) {
+            return null;
+        }
     }
 
     private ChatCompletionResponse mapToGatewayResponse(OpenAiResponse resp, String requestedModel) {
+        OpenAiResponse.OpenAiChoice first = resp.getChoices().get(0);
         Choice choice = Choice.builder()
-                .index(resp.getChoices().get(0).getIndex())
+                .index(first.getIndex())
                 .message(ChatMessage.builder()
-                        .role(resp.getChoices().get(0).getMessage().getRole())
-                        .content(resp.getChoices().get(0).getMessage().getContent())
+                        .role(first.getMessage().getRole())
+                        .content(first.getMessage().getContent())
                         .build())
-                .finishReason(resp.getChoices().get(0).getFinishReason())
+                .finishReason(first.getFinishReason())
                 .build();
 
         Usage usage = Usage.builder()
