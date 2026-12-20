@@ -19,6 +19,7 @@ import java.util.Map;
  *   gateway.models.*      -> logical alias -> ordered list of (provider, model)
  *   gateway.resilience.*  -> circuit breaker, jittered retry, and bulkhead limits
  *   gateway.admin.*       -> admin plane authentication token
+ *   gateway.rate-limit.*  -> Redis token-bucket rate limiting and monthly budgets
  */
 @Component
 @ConfigurationProperties(prefix = "gateway")
@@ -30,6 +31,7 @@ public class GatewayProperties {
     private Map<String, List<ModelTarget>> models = new LinkedHashMap<>();
     private Resilience resilience = new Resilience();
     private Admin admin = new Admin();
+    private RateLimit rateLimit = new RateLimit();
 
     @Data
     @NoArgsConstructor
@@ -86,5 +88,16 @@ public class GatewayProperties {
     @Data
     public static class Admin {
         private String token = "lgk_admin_dev_token";
+    }
+
+    @Data
+    public static class RateLimit {
+        private boolean enabled = true;
+        private int maxRequestBytes = 1_048_576;
+        private int defaultCompletionTokens = 512;
+        private boolean redisFallbackEnabled = true;
+        private double redisFallbackScale = 0.5;
+        private long budgetFlushIntervalMs = 5000;
+        private long budgetKeyTtlSeconds = 3_888_000L;
     }
 }
