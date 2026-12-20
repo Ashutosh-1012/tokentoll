@@ -115,4 +115,32 @@ class AdminTenantControllerTest {
         assertFalse(existing.getActive());
         verify(apiKeyService).evictByHash("abc123hash");
     }
+
+    @Test
+    @DisplayName("Updating tenant limits evicts cached tenant entries immediately")
+    void updateTenantEvictsTenantCache() {
+        UUID tenantId = UUID.randomUUID();
+        Tenant existing = Tenant.builder()
+                .id(tenantId)
+                .name("acme-corp")
+                .plan("free")
+                .rpmLimit(60)
+                .tpmLimit(40000)
+                .monthlyTokenBudget(1_000_000L)
+                .build();
+
+        when(tenantRepository.findById(tenantId)).thenReturn(Optional.of(existing));
+        when(tenantRepository.save(any())).thenAnswer(inv -> inv.getArgument(0));
+
+        AdminTenantController.TenantUpdateRequest req = new AdminTenantController.TenantUpdateRequest();
+        req.setRpmLimit(300);
+        req.setTpmLimit(150000);
+
+        ResponseEntity<?> response = controller.updateTenant(tenantId, req);
+
+        assertEquals(HttpStatus.OK, response.getStatusCode());
+        assertEquals(300, existing.getRpmLimit());
+        assertEquals(150000, existing.getTpmLimit());
+        verify(apiKeyService).evictByTenantId(tenantId);
+    }
 }

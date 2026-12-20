@@ -11,6 +11,7 @@ import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Size;
 import lombok.Data;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.domain.Sort;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -29,6 +30,7 @@ import java.util.UUID;
 @RestController
 @RequestMapping("/admin/tenants")
 @RequiredArgsConstructor
+@Slf4j
 public class AdminTenantController {
 
     private static final String KEY_PREFIX = "lgk_live_";
@@ -56,6 +58,9 @@ public class AdminTenantController {
                 .build();
 
         Tenant saved = tenantRepository.save(tenant);
+        log.info("AUDIT action=tenant.create tenantId={} name={} plan={} rpm={} tpm={} budget={}",
+                saved.getId(), saved.getName(), saved.getPlan(),
+                saved.getRpmLimit(), saved.getTpmLimit(), saved.getMonthlyTokenBudget());
         return ResponseEntity.status(HttpStatus.CREATED).body(toTenantView(saved));
     }
 
@@ -88,7 +93,12 @@ public class AdminTenantController {
                     if (req.getRpmLimit() != null) tenant.setRpmLimit(req.getRpmLimit());
                     if (req.getTpmLimit() != null) tenant.setTpmLimit(req.getTpmLimit());
                     if (req.getMonthlyTokenBudget() != null) tenant.setMonthlyTokenBudget(req.getMonthlyTokenBudget());
-                    return ResponseEntity.ok(toTenantView(tenantRepository.save(tenant)));
+                    Tenant saved = tenantRepository.save(tenant);
+                    apiKeyService.evictByTenantId(tenantId);
+                    log.info("AUDIT action=tenant.update tenantId={} plan={} rpm={} tpm={} budget={}",
+                            saved.getId(), saved.getPlan(), saved.getRpmLimit(),
+                            saved.getTpmLimit(), saved.getMonthlyTokenBudget());
+                    return ResponseEntity.ok(toTenantView(saved));
                 })
                 .orElseGet(() -> notFound("Tenant not found: " + tenantId));
     }
@@ -109,6 +119,8 @@ public class AdminTenantController {
                             .label(req.getLabel().trim())
                             .active(true)
                             .build());
+                    log.info("AUDIT action=apikey.create tenantId={} keyId={} prefix={}",
+                            tenant.getId(), saved.getId(), saved.getKeyPrefix());
 
                     return ResponseEntity.status(HttpStatus.CREATED).body(new ApiKeyCreatedView(
                             saved.getId(),
@@ -149,6 +161,8 @@ public class AdminTenantController {
                     apiKey.setActive(false);
                     apiKeyRepository.save(apiKey);
                     apiKeyService.evictByHash(apiKey.getKeyHash());
+                    log.info("AUDIT action=apikey.revoke tenantId={} keyId={} prefix={}",
+                            tenantId, keyId, apiKey.getKeyPrefix());
                     return ResponseEntity.noContent().build();
                 })
                 .orElseGet(() -> notFound("API key not found for tenant: " + keyId));

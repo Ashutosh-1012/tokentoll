@@ -11,6 +11,7 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
 import java.util.Optional;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
 @Service
@@ -75,6 +76,16 @@ public class ApiKeyService {
     public void evictByHash(String keyHash) {
         if (keyHash != null) {
             validKeyCache.invalidate(keyHash);
+        }
+    }
+
+    /**
+     * Evicts all cached API-key -> Tenant entries for a tenant after plan/limit updates
+     * so updated RPM/TPM/budget settings apply immediately on this node.
+     */
+    public void evictByTenantId(UUID tenantId) {
+        if (tenantId != null) {
+            validKeyCache.asMap().values().removeIf(t -> tenantId.equals(t.getId()));
         }
     }
 
