@@ -171,6 +171,13 @@ public class OpenAiProviderAdapter implements ProviderAdapter {
 
                 try {
                     OpenAiResponse chunk = objectMapper.readValue(data, OpenAiResponse.class);
+                    if (chunk.getUsage() != null) {
+                        target.setReportedUsage(Usage.builder()
+                                .promptTokens(chunk.getUsage().getPromptTokens())
+                                .completionTokens(chunk.getUsage().getCompletionTokens())
+                                .totalTokens(chunk.getUsage().getTotalTokens())
+                                .build());
+                    }
                     if (chunk.getChoices() == null || chunk.getChoices().isEmpty()) {
                         continue;
                     }

@@ -139,9 +139,24 @@ public class OllamaProviderAdapter implements ProviderAdapter {
                     continue;
                 }
 
-                OllamaResponse chunk = objectMapper.readValue(line, OllamaResponse.class);
+                OllamaResponse chunk;
+                try {
+                    chunk = objectMapper.readValue(line, OllamaResponse.class);
+                } catch (Exception parseEx) {
+                    log.warn("Could not parse Ollama stream chunk: {}", line);
+                    continue;
+                }
 
                 if (Boolean.TRUE.equals(chunk.getDone())) {
+                    if (chunk.getPromptEvalCount() != null || chunk.getEvalCount() != null) {
+                        int prompt = chunk.getPromptEvalCount() != null ? chunk.getPromptEvalCount() : 0;
+                        int completion = chunk.getEvalCount() != null ? chunk.getEvalCount() : 0;
+                        target.setReportedUsage(Usage.builder()
+                                .promptTokens(prompt)
+                                .completionTokens(completion)
+                                .totalTokens(prompt + completion)
+                                .build());
+                    }
                     target.complete();
                     return;
                 }

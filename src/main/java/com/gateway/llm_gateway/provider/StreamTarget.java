@@ -1,9 +1,14 @@
 package com.gateway.llm_gateway.provider;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.gateway.llm_gateway.dto.Usage;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import java.io.IOException;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Wraps SseEmitter to enforce the critical streaming failover boundary:
@@ -20,13 +25,19 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *   an SSE error event and complete the stream cleanly.
  * - Client disconnects (IOException during send) mark clientDisconnected=true so
  *   adapters immediately close the upstream HTTP stream and stop wasting tokens.
+ * - Tracks emitted output characters and optional upstream-reported final Usage so
+ *   TPM reservations and monthly budgets reconcile accurately for streaming requests.
  */
 public class StreamTarget {
+
+    private static final ObjectMapper ERROR_MAPPER = new ObjectMapper();
 
     private final SseEmitter emitter;
     private final AtomicBoolean firstChunkSent = new AtomicBoolean(false);
     private final AtomicBoolean clientDisconnected = new AtomicBoolean(false);
     private final AtomicBoolean completed = new AtomicBoolean(false);
+    private final AtomicInteger outputChars = new AtomicInteger(0);
+    private final AtomicReference<Usage> reportedUsage = new AtomicReference<>();
 
     public StreamTarget(SseEmitter emitter) {
         this.emitter = emitter;
@@ -34,12 +45,15 @@ public class StreamTarget {
 
     /**
      * Sends a single token/delta chunk to the client.
-     * Marks firstChunkSent=true upon successful write.
+     * Marks firstChunkSent=true upon successful write and tracks streamed characters.
      */
     public void sendChunk(String data) throws IOException {
         try {
             emitter.send(SseEmitter.event().data(data));
             firstChunkSent.set(true);
+            if (data != null) {
+                outputChars.addAndGet(data.length());
+            }
         } catch (IOException | IllegalStateException e) {
             clientDisconnected.set(true);
             throw new IOException("Client disconnected while writing SSE chunk", e);
@@ -66,10 +80,16 @@ public class StreamTarget {
     public void failMidStream(String message) {
         if (completed.compareAndSet(false, true)) {
             try {
-                String safeMsg = message == null ? "Upstream stream interrupted" : message.replace("\"", "'");
-                emitter.send(SseEmitter.event()
-                        .name("error")
-                        .data("{\"error\":{\"type\":\"provider_error\",\"message\":\"" + safeMsg + "\"}}"));
+                String safeMsg = (message == null || message.isBlank())
+                        ? "Upstream stream interrupted"
+                        : message;
+                String json = ERROR_MAPPER.writeValueAsString(Map.of(
+                        "error", Map.of(
+                                "type", "provider_error",
+                                "message", safeMsg
+                        )
+                ));
+                emitter.send(SseEmitter.event().name("error").data(json));
                 emitter.complete();
             } catch (Exception ignored) {
                 // Client already disconnected
@@ -87,5 +107,19 @@ public class StreamTarget {
 
     public void markClientDisconnected() {
         clientDisconnected.set(true);
+    }
+
+    public int getOutputChars() {
+        return outputChars.get();
+    }
+
+    public void setReportedUsage(Usage usage) {
+        if (usage != null) {
+            reportedUsage.set(usage);
+        }
+    }
+
+    public Usage getReportedUsage() {
+        return reportedUsage.get();
     }
 }
