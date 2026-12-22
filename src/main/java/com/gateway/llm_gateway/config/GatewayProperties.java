@@ -32,6 +32,7 @@ public class GatewayProperties {
     private Resilience resilience = new Resilience();
     private Admin admin = new Admin();
     private RateLimit rateLimit = new RateLimit();
+    private Cache cache = new Cache();
 
     @Data
     @NoArgsConstructor
@@ -99,5 +100,21 @@ public class GatewayProperties {
         private double redisFallbackScale = 0.5;
         private long budgetFlushIntervalMs = 5000;
         private long budgetKeyTtlSeconds = 3_888_000L;
+    }
+
+    @Data
+    public static class Cache {
+        private boolean enabled = true;
+        private double similarityThreshold = 0.95;
+        private double maxTemperature = 0.3;
+        private long ttlSeconds = 3600;
+        private long lookupTimeoutMs = 150;
+        private boolean piiGuardEnabled = true;
+        private String embeddingProvider = "auto";
+        private String openaiEmbeddingModel = "text-embedding-3-small";
+        private String ollamaEmbeddingModel = "nomic-embed-text";
+        private int embeddingTimeoutMs = 200;
+        private int embeddingDimensions = 1536;
+        private List<String> disabledTenants = List.of();
     }
 }
