@@ -1,0 +1,57 @@
+groups:
+  - name: llm-gateway-alerts
+    rules:
+      - alert: LlmGatewayHighErrorRate
+        expr: |
+          (
+            sum(rate(llm_gateway_requests_total{status=~"5.."}[2m]))
+            /
+            clamp_min(sum(rate(llm_gateway_requests_total[2m])), 0.001)
+          ) > 0.05
+          and sum(rate(llm_gateway_requests_total[2m])) > 0.1
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "LLM Gateway 5xx error rate above 5%"
+          description: "More than 5% of LLM Gateway requests are failing with 5xx responses over the last 2 minutes."
+
+      - alert: LlmGatewayCircuitBreakerOpen
+        expr: max by (provider) (llm_gateway_circuit_breaker_state) == 2
+        for: 30s
+        labels:
+          severity: warning
+        annotations:
+          summary: "Circuit breaker OPEN for provider {{ $labels.provider }}"
+          description: "Upstream provider {{ $labels.provider }} circuit breaker transitioned to OPEN (state=2)."
+
+      - alert: LlmGatewayHighLatencyP95
+        expr: |
+          histogram_quantile(
+            0.95,
+            sum by (le, provider) (rate(llm_gateway_latency_seconds_bucket[2m]))
+          ) > 5.0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High p95 request latency for {{ $labels.provider }}"
+          description: "p95 gateway latency exceeded 5 seconds for provider {{ $labels.provider }}."
+
+      - alert: LlmGatewayRateLimitStorm
+        expr: sum(rate(gateway_ratelimit_rejections_total[2m])) > 1.0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Sustained rate-limit rejections (> 1 req/s)"
+          description: "Tenants are triggering sustained 429 rejections across RPM/TPM/monthly budget checks."
+
+      - alert: LlmGatewayRedisRateLimitFallback
+        expr: increase(gateway_ratelimit_redis_fallback_total[2m]) > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Redis rate-limiter fallback active"
+          description: "Gateway switched to local conservative token buckets because Redis rate-limit checks failed."
