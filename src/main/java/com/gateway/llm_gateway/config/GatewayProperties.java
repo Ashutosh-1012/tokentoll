@@ -33,6 +33,7 @@ public class GatewayProperties {
     private Admin admin = new Admin();
     private RateLimit rateLimit = new RateLimit();
     private Cache cache = new Cache();
+    private Incidents incidents = new Incidents();
 
     @Data
     @NoArgsConstructor
@@ -116,5 +117,25 @@ public class GatewayProperties {
         private int embeddingTimeoutMs = 200;
         private int embeddingDimensions = 1536;
         private List<String> disabledTenants = List.of();
+    }
+
+    @Data
+    public static class Incidents {
+        private boolean enabled = true;
+        private long digestIntervalMs = 300_000L; // 5 minutes
+        private int digestWindowMinutes = 15;
+        private String runbooksDir = "docs/runbooks";
+        private boolean ingestRunbooksOnStartup = true;
+        private int ragTopK = 5;
+        private int maxContextChars = 8_000;
+        private int maxWindowHours = 24;
+
+        /**
+         * LLM synthesis backend: "auto" (uses ProviderRouter when OpenAI key configured, else grounded local synthesis),
+         * "router", or "local".
+         */
+        private String llmProvider = "auto";
+        private String analyzerModel = "default-small";
+        private String analyzerTenantName = "internal-analyzer";
     }
 }
