@@ -6,6 +6,7 @@ import com.gateway.llm_gateway.auth.TenantContext;
 import com.gateway.llm_gateway.config.GatewayProperties;
 import com.gateway.llm_gateway.dto.ChatCompletionRequest;
 import com.gateway.llm_gateway.entity.Tenant;
+import com.gateway.llm_gateway.observability.GatewayTracing;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
@@ -13,6 +14,7 @@ import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.ConstraintViolation;
 import jakarta.validation.Validator;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
@@ -54,17 +56,29 @@ public class RateLimitFilter extends OncePerRequestFilter {
     private final GatewayProperties gatewayProperties;
     private final ObjectMapper objectMapper;
     private final Validator validator;
+    private final GatewayTracing gatewayTracing;
 
     public RateLimitFilter(RateLimiterService rateLimiterService,
                            TokenEstimator tokenEstimator,
                            GatewayProperties gatewayProperties,
                            ObjectMapper objectMapper,
                            Validator validator) {
+        this(rateLimiterService, tokenEstimator, gatewayProperties, objectMapper, validator, GatewayTracing.noop());
+    }
+
+    @Autowired
+    public RateLimitFilter(RateLimiterService rateLimiterService,
+                           TokenEstimator tokenEstimator,
+                           GatewayProperties gatewayProperties,
+                           ObjectMapper objectMapper,
+                           Validator validator,
+                           GatewayTracing gatewayTracing) {
         this.rateLimiterService = rateLimiterService;
         this.tokenEstimator = tokenEstimator;
         this.gatewayProperties = gatewayProperties;
         this.objectMapper = objectMapper;
         this.validator = validator;
+        this.gatewayTracing = gatewayTracing != null ? gatewayTracing : GatewayTracing.noop();
     }
     @Override
     protected boolean shouldNotFilter(HttpServletRequest request) {
@@ -140,7 +154,11 @@ public class RateLimitFilter extends OncePerRequestFilter {
 
         // 3. Atomic RPM + TPM + Monthly Budget check
         long tokensToReserve = estimatedTokens;
-        RateLimitDecision decision = rateLimiterService.checkAndReserve(tenant, tokensToReserve);
+        RateLimitDecision decision = gatewayTracing.inSpan(
+                "rate_limit",
+                Map.of("estimated_tokens", String.valueOf(tokensToReserve)),
+                () -> rateLimiterService.checkAndReserve(tenant, tokensToReserve)
+        );
         if (!decision.allowed()) {
             writeRateLimitHeaders(response, decision);
             response.setHeader(HttpHeaders.RETRY_AFTER, String.valueOf(decision.retryAfterSeconds()));
