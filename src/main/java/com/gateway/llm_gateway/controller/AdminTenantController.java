@@ -3,6 +3,7 @@ package com.gateway.llm_gateway.controller;
 import com.gateway.llm_gateway.auth.ApiKeyService;
 import com.gateway.llm_gateway.entity.ApiKey;
 import com.gateway.llm_gateway.entity.Tenant;
+import com.gateway.llm_gateway.logging.TenantUsageService;
 import com.gateway.llm_gateway.repository.ApiKeyRepository;
 import com.gateway.llm_gateway.repository.TenantRepository;
 import jakarta.validation.Valid;
@@ -10,8 +11,8 @@ import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Size;
 import lombok.Data;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.domain.Sort;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -29,7 +30,6 @@ import java.util.UUID;
  */
 @RestController
 @RequestMapping("/admin/tenants")
-@RequiredArgsConstructor
 @Slf4j
 public class AdminTenantController {
 
@@ -40,7 +40,25 @@ public class AdminTenantController {
     private final TenantRepository tenantRepository;
     private final ApiKeyRepository apiKeyRepository;
     private final ApiKeyService apiKeyService;
+    private final TenantUsageService tenantUsageService;
     private final SecureRandom secureRandom = new SecureRandom();
+
+    public AdminTenantController(TenantRepository tenantRepository,
+                                 ApiKeyRepository apiKeyRepository,
+                                 ApiKeyService apiKeyService) {
+        this(tenantRepository, apiKeyRepository, apiKeyService, null);
+    }
+
+    @Autowired
+    public AdminTenantController(TenantRepository tenantRepository,
+                                 ApiKeyRepository apiKeyRepository,
+                                 ApiKeyService apiKeyService,
+                                 TenantUsageService tenantUsageService) {
+        this.tenantRepository = tenantRepository;
+        this.apiKeyRepository = apiKeyRepository;
+        this.apiKeyService = apiKeyService;
+        this.tenantUsageService = tenantUsageService;
+    }
 
     @PostMapping
     public ResponseEntity<?> createTenant(@Valid @RequestBody TenantCreateRequest req) {
@@ -101,6 +119,25 @@ public class AdminTenantController {
                     return ResponseEntity.ok(toTenantView(saved));
                 })
                 .orElseGet(() -> notFound("Tenant not found: " + tenantId));
+    }
+
+    @GetMapping("/{tenantId}/usage")
+    public ResponseEntity<?> getTenantUsage(@PathVariable UUID tenantId,
+                                            @RequestParam Instant from,
+                                            @RequestParam Instant to,
+                                            @RequestParam(defaultValue = "day") String groupBy) {
+        if (!tenantRepository.existsById(tenantId)) {
+            return notFound("Tenant not found: " + tenantId);
+        }
+        if (tenantUsageService == null) {
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                    .body(errorBody("service_unavailable", "Usage reporting service unavailable"));
+        }
+        try {
+            return ResponseEntity.ok(tenantUsageService.getUsageReport(tenantId, from, to, groupBy));
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(errorBody("invalid_request", e.getMessage()));
+        }
     }
 
     @PostMapping("/{tenantId}/keys")
