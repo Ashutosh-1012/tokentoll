@@ -34,6 +34,8 @@ public class GatewayProperties {
     private RateLimit rateLimit = new RateLimit();
     private Cache cache = new Cache();
     private Incidents incidents = new Incidents();
+    private Security security = new Security();
+    private Retention retention = new Retention();
 
     @Data
     @NoArgsConstructor
@@ -137,5 +139,19 @@ public class GatewayProperties {
         private String llmProvider = "auto";
         private String analyzerModel = "default-small";
         private String analyzerTenantName = "internal-analyzer";
+    }
+
+    @Data
+    public static class Security {
+        private int maxJsonNestingDepth = 32;
+        private int maxFailedAuthPerMinute = 30;
+    }
+
+    @Data
+    public static class Retention {
+        private boolean enabled = true;
+        private int requestLogsDays = 30;
+        private int batchSize = 5000;
+        private long cleanupIntervalMs = 600_000L; // 10 minutes
     }
 }
