@@ -1,12 +1,16 @@
 package com.gateway.llm_gateway.logging;
 
+import com.gateway.llm_gateway.anomaly.UsageEvent;
+import com.gateway.llm_gateway.anomaly.UsageEventPublisher;
 import com.gateway.llm_gateway.entity.RequestLog;
 import com.gateway.llm_gateway.repository.RequestLogRepository;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.scheduling.annotation.Async;
 import org.springframework.stereotype.Service;
 
+import java.time.Instant;
 import java.util.UUID;
 
 /**
@@ -40,11 +44,27 @@ import java.util.UUID;
  * - Number of provider failovers
  */
 @Service
-@RequiredArgsConstructor
 @Slf4j
 public class AsyncUsageLogger {
 
     private final RequestLogRepository requestLogRepository;
+    private final UsageEventPublisher usageEventPublisher;
+
+    public AsyncUsageLogger(RequestLogRepository requestLogRepository) {
+        this(requestLogRepository, (UsageEventPublisher) null);
+    }
+
+    @Autowired
+    public AsyncUsageLogger(RequestLogRepository requestLogRepository,
+                            ObjectProvider<UsageEventPublisher> usageEventPublisherProvider) {
+        this(requestLogRepository, usageEventPublisherProvider.getIfAvailable());
+    }
+
+    public AsyncUsageLogger(RequestLogRepository requestLogRepository,
+                            UsageEventPublisher usageEventPublisher) {
+        this.requestLogRepository = requestLogRepository;
+        this.usageEventPublisher = usageEventPublisher;
+    }
 
     @Async
     public void log(LogEntry entry) {
@@ -63,6 +83,22 @@ public class AsyncUsageLogger {
                     .build();
 
             requestLogRepository.save(requestLog);
+
+            if (usageEventPublisher != null) {
+                usageEventPublisher.publishUsageEvent(new UsageEvent(
+                        entry.tenantId(),
+                        entry.providerId(),
+                        entry.model(),
+                        entry.statusCode(),
+                        entry.cacheHit(),
+                        entry.failoverCount(),
+                        entry.promptTokens(),
+                        entry.completionTokens(),
+                        entry.latencyMs(),
+                        entry.errorType(),
+                        Instant.now()
+                ));
+            }
 
         } catch (Exception e) {
             // NEVER let an audit log failure crash the application.
