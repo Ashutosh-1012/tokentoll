@@ -1,357 +1,175 @@
-# tokentoll
+# LLM Gateway
 
-> Multi-tenant LLM gateway with semantic caching, token-based rate limiting, provider failover and AI-driven incident analysis.
-
-![Java](https://img.shields.io/badge/Java-21-orange) ![Spring Boot](https://img.shields.io/badge/Spring%20Boot-3-brightgreen) ![React](https://img.shields.io/badge/React-TypeScript-blue) ![License](https://img.shields.io/badge/license-MIT-lightgrey)
-
-**tokentoll** sits between your applications and LLM providers (OpenAI, Claude, Gemini, local models). It meters usage, controls cost, protects against abuse, keeps traffic flowing when a provider fails, and uses AI to explain incidents when something goes wrong.
-
-> **Status:** 🚧 In active development. See the [Roadmap](#roadmap) for what is done and what is next.
-
----
-
-## Table of Contents
-
-- [Why tokentoll](#why-tokentoll)
-- [Features](#features)
-- [Architecture](#architecture)
-- [Tech Stack](#tech-stack)
-- [Getting Started](#getting-started)
-- [Configuration](#configuration)
-- [API Overview](#api-overview)
-- [Admin Console](#admin-console)
-- [Design Decisions and Trade-offs](#design-decisions-and-trade-offs)
-- [Load Test Results](#load-test-results)
-- [Testing](#testing)
-- [Deployment](#deployment)
-- [Project Structure](#project-structure)
-- [Roadmap](#roadmap)
-- [License](#license)
-- [Author](#author)
-
----
-
-## Why tokentoll
-
-Teams that ship LLM features quickly run into the same problems:
-
-| Problem | How tokentoll solves it |
-|---|---|
-| One provider outage breaks the product | Automatic failover with circuit breakers |
-| LLM bills grow without warning | Semantic caching, per-tenant token budgets |
-| One tenant can starve everyone else | Token-aware rate limiting |
-| Sensitive data leaves the company | PII redaction and prompt-injection checks |
-| Nobody knows why costs or errors spiked | Kafka-based anomaly detection with AI root-cause summaries |
-
----
-
-## Features
-
-**Gateway core**
-- Unified REST API for multiple LLM providers, with streaming through Server-Sent Events (SSE)
-- Smart routing and automatic failover using Resilience4j circuit breakers
-- Semantic cache using PostgreSQL + pgvector: similar prompts return cached answers
-
-**Cost and abuse control**
-- Token-based rate limiting (not just requests per second) backed by Redis and atomic Lua scripts
-- Monthly token and cost budgets per tenant, enforced at request time
-- PII redaction (emails, phone numbers, card numbers) before data leaves your system
-- Basic prompt-injection detection
-
-**Incident intelligence**
-- Usage events published to Kafka
-- Real-time anomaly detection: cost spikes, latency jumps, error bursts, abusive tenants
-- AI incident analyzer (Spring AI + RAG on pgvector): retrieves similar past incidents and generates a root-cause summary with a suggested fix
-- Real-time alerts delivered to the UI over SSE
-
-**Platform**
-- Multi-tenancy with API keys, JWT authentication and role-based access control
-- Audit log of administrative actions
-- Evaluation module: replay a saved prompt set on two models and compare quality, cost and latency
-- Metrics with Micrometer, Prometheus and Grafana
+> Multi-tenant LLM gateway built with **Java 21 (Virtual Threads)**, **Spring Boot 3.3.5**, **PostgreSQL 16 + pgvector**, **Redis 7**, **Resilience4j**, **Micrometer / OpenTelemetry**, **Prometheus**, and **Grafana**.
 
 ---
 
 ## Architecture
 
-```
-                         +---------------------+
-   Client apps  ───────► |   tokentoll-api     | ───────►  LLM providers
- (API key / JWT)         |  (Spring Boot)      |           (OpenAI, Claude,
-                         |                     |            Gemini, local)
-                         |  auth → rate limit  |
-                         |  → guardrails →     |
-                         |  cache → router     |
-                         +----+-------+--------+
-                              |       |
-                  +-----------+       +-------------+
-                  v                                 v
-            +-----------+                    +-------------+
-            |   Redis   |                    |  PostgreSQL |
-            | rate/limit|                    |  + pgvector |
-            | budgets   |                    |  cache, RAG |
-            +-----------+                    +------+------+
-                                                    ^
-                              usage events          |
-   tokentoll-api ──────────► Kafka ──► tokentoll-analyzer
-                                       (anomaly detection +
-                                        AI incident analysis)
-                                                    |
-                                                    v  SSE alerts
-                                          tokentoll-ui (React + TS)
-```
+```text
+Client Apps (Bearer API Key)
+        │
+        ▼
+┌──────────────────────────────────────────────────────────────────────┐
+│                        LLM Gateway (Spring Boot 3.3)                 │
+│                                                                      │
+│  ObservabilityFilter (requestId / OTel traceId / spanId / MDC)       │
+│        ▼                                                             │
+│  ApiKeyAuthenticationFilter (SHA-256 + Caffeine + IP brute-force)    │
+│        ▼                                                             │
+│  RateLimitFilter (1MB body cap, validation, Redis Lua RPM/TPM/budget)│
+│        ▼                                                             │
+│  ChatCompletionController (JSON + SSE Streaming)                     │
+│        ├── SemanticCacheService (exact SHA-256 + pgvector HNSW)      │
+│        └── ProviderRouter (Resilience4j CB, Retry, Bulkhead)         │
+│               ├── OpenAiProviderAdapter                              │
+│               ├── OllamaProviderAdapter                              │
+│               └── MockProviderService (ChaosRule testing)            │
+└───────┬────────────────────────┬─────────────────────────┬───────────┘
+        │                        │                         │
+        ▼                        ▼                         ▼
+   Redis 7             PostgreSQL 16 + pgvector       Prometheus & Grafana
+ (Lua token buckets,   (tenants, keys, request_logs,  (bounded metrics,
+  monthly budgets)      semantic_cache, incident_docs) 4 dashboards, alerts)
 
-**Request flow**
-1. Client sends a request with an API key or JWT.
-2. Auth and tenant resolution, then token-aware rate limit and budget check (Redis).
-3. Guardrails: PII redaction and prompt-injection checks.
-4. Semantic cache lookup (pgvector). On a hit, return immediately.
-5. On a miss, route to a provider, with circuit breaker and failover.
-6. Stream the response back over SSE and publish a usage event to Kafka.
-7. The analyzer consumes events, detects anomalies, and generates AI incident summaries.
+Admin Plane (/admin/**, constant-time ROLE_ADMIN token):
+  • Tenants & CSPRNG API Keys   • Providers & Health   • Cache Purge/Stats
+  • Read-only RAG Incident Analyzer (Digests + Runbooks + Citation Validation)
+```
 
 ---
 
-## Tech Stack
+## Features Implemented (Phases 0 – 9)
 
-| Layer | Technology |
-|---|---|
-| Backend | Java 21, Spring Boot 3, Spring Cloud Gateway / WebFlux, Spring Security, Spring AI |
-| Resilience | Resilience4j |
-| Messaging | Apache Kafka |
-| Data | PostgreSQL, pgvector, Redis |
-| Frontend | React 18, TypeScript, Vite, TanStack Query, Recharts, Tailwind CSS |
-| Observability | Micrometer, Prometheus, Grafana |
-| Testing | JUnit 5, Testcontainers, Vitest, k6 |
-| Delivery | Docker, Docker Compose, Kubernetes, GitHub Actions |
+- **Multi-Tenant Auth & Admin Separation:** CSPRNG `lgk_live_*` keys stored as SHA-256 hashes, positive/negative Caffeine caches, per-IP failed-auth throttling (`429`, proxy-safe via `server.forward-headers-strategy=framework`), constant-time `ROLE_ADMIN` token on `/admin/**`, structured `AUDIT` logs, and fail-fast `ProductionSafetyGuard` (`@Profile("prod")`).
+- **Idempotency & Data Plane APIs:** OpenAI-compatible `POST /v1/chat/completions` (JSON + SSE streaming), `POST /v1/embeddings`, and `GET /v1/models`. Per-tenant Redis `Idempotency-Key` support (`SET NX EX`) with safe replay (`X-Idempotency-Replayed: true`, TPM refund), payload-mismatch rejection (`422`), and concurrent conflict handling (`409`).
+- **Routing, Streaming & Resilience:** Logical model aliases (`default-small`, `default-large`, `mock-only`), OpenAI/Ollama/Mock adapters, Resilience4j circuit breaker + jittered retry + semaphore bulkhead, `429` `Retry-After` backoff, pre-first-chunk SSE failover boundary (`StreamTarget`), and operator breaker reset (`POST /admin/providers/{id}/reset`).
+- **Rate Limiting & Budgets:** Atomic Redis Lua token buckets (RPM + TPM reserve-and-reconcile using Redis `TIME`), monthly token budget flush to Postgres, `LocalRateLimiterFallback` during Redis outages.
+- **Semantic Cache:** `pgvector` HNSW cosine index, exact SHA-256 → semantic similarity (`>= 0.95`, `0.00%` FPR on 104-pair eval), PII/secret guard, `Cache-Control: no-cache`, per-tenant `disabledTenants` switch, `200ms`/`150ms` timeout degradation, TPM refunds on `HIT`, `DELETE /admin/cache`, and live policy inspection via `GET /admin/cache/stats`.
+- **Observability & Admin APIs:** Bounded-cardinality Micrometer metrics (`llm_gateway_requests_total`, `llm_gateway_latency_seconds`, `llm_gateway_token_usage_total`, `llm_gateway_circuit_breaker_state`, `gateway_failovers_total`, `gateway_cost_usd_total`), OpenTelemetry tracing spans & MDC IDs, Logstash JSON logs, Prometheus scrape + 5 alert rules, 4 auto-provisioned Grafana dashboards, K8s `readiness`/`liveness` probes, `GET /admin/system/info`, `GET /admin/usage/summary`, and `GET /admin/tenants/{id}/usage`.
+- **RAG Incident Analyzer:** Flyway `V5` `incident_docs`, PII/secret/prompt-injection redaction (`SensitiveDataRedactor`), startup ingestion of 4 runbooks (`docs/runbooks/*.md`), `@Scheduled` `DigestJob`, read-only `POST /admin/incidents/analyze`, `/ask`, & `/digests/run` with strict JSON + citation allowlist validation and 1 retry.
+- **Hardening & Release:** Non-root multi-stage Dockerfiles (`server/Dockerfile` UID `10001`, `client/Dockerfile` Nginx), `application-prod.properties`, Jackson JSON nesting depth limit, graceful shutdown, hardened Kubernetes manifests (`deploy/k8s/`), GitHub Actions CI (`.github/workflows/ci.yml`: tests, gitleaks, Trivy), `25/25` OpenAPI contract test, Swagger UI (non-prod), and full-stack Testcontainers E2E suite.
+- **Stretch (Phase 9):** Kafka usage event producer & anomaly detection consumer (`ERROR_BURST`, `RATE_LIMIT_STORM`, `LATENCY_SPIKE`, `COST_SPIKE`), cooldown-throttled auto-triggered RAG incident analysis (`/admin/anomalies`), cost-aware routing (`X-Gateway-Routing-Strategy: cost|priority`), and feature-sliced React 18 + TypeScript Admin Console (`client/`).
 
 ---
 
-## Getting Started
+## Quickstart
 
-### Prerequisites
-- Java 21
-- Node.js 20+
-- Docker and Docker Compose
-- At least one LLM provider API key (or a local model endpoint)
-
-### Run with Docker Compose
-
+### 1. Copy environment variables
 ```bash
-git clone <your-repo-url>
-cd tokentoll
-
 cp .env.example .env
-# edit .env and add your provider API keys
-
-docker compose up --build
 ```
 
-Services:
-
-| Service | URL |
-|---|---|
-| API | http://localhost:8080 |
-| Admin console | http://localhost:3000 |
-| Swagger / OpenAPI | http://localhost:8080/swagger-ui.html |
-| Grafana | http://localhost:3001 |
-| Prometheus | http://localhost:9090 |
-
-### Run locally for development
-
+### 2. Start PostgreSQL (pgvector), Redis, Prometheus, and Grafana
 ```bash
-# 1. start dependencies (Postgres, Redis, Kafka)
-docker compose up -d postgres redis kafka
+docker compose up -d
+```
 
-# 2. backend
-cd backend
+### 3. Run the Backend (`server/`)
+```bash
+cd server
 ./mvnw spring-boot:run
+```
+(Windows PowerShell: `cd server; .\mvnw.cmd spring-boot:run`)
 
-# 3. frontend
-cd frontend
+### 4. Run the Frontend (`client/`) & Optional Kafka
+```bash
+# React + TypeScript Admin Console (http://localhost:5173)
+cd client
 npm install
+npm run gen:api   # optional: regenerate OpenAPI types from ../docs/openapi.yaml
 npm run dev
+
+# Full containerized stack (postgres, redis, prometheus, grafana, server, client)
+docker compose --profile app up -d --build
+
+# Optional KRaft Kafka broker
+docker compose --profile kafka up -d kafka
+KAFKA_ENABLED=true ./mvnw -f server/pom.xml spring-boot:run
 ```
 
----
-
-## Configuration
-
-Set these in `.env` (see `.env.example`):
-
-| Variable | Description |
-|---|---|
-| `OPENAI_API_KEY` | OpenAI provider key (optional) |
-| `ANTHROPIC_API_KEY` | Anthropic provider key (optional) |
-| `GEMINI_API_KEY` | Google Gemini provider key (optional) |
-| `JWT_SECRET` | Secret used to sign JWTs |
-| `DB_URL`, `DB_USER`, `DB_PASSWORD` | PostgreSQL connection |
-| `REDIS_URL` | Redis connection |
-| `KAFKA_BOOTSTRAP_SERVERS` | Kafka brokers |
-| `CACHE_SIMILARITY_THRESHOLD` | Minimum similarity for a semantic cache hit (for example `0.95`) |
-
-Never commit real keys. `.env` is listed in `.gitignore`.
+Endpoints:
+- Admin Console UI: `http://localhost:5173` (dev token: `lgk_admin_dev_token`)
+- Swagger UI (non-prod): `http://localhost:5173/swagger-ui.html`
+- Gateway API: `http://localhost:8080/v1/chat/completions`, `/v1/embeddings`, `/v1/models`
+- Health probes & Prometheus metrics: `http://localhost:8080/actuator/health/readiness`, `/actuator/health/liveness`, `/actuator/prometheus`
+- Prometheus UI: `http://localhost:9090`
+- Grafana Dashboards: `http://localhost:3000` (auto-provisioned under folder **LLM Gateway**)
 
 ---
 
-## API Overview
+## Example `curl` Commands
 
-Full interactive docs are available at `/swagger-ui.html`.
-
-| Method | Endpoint | Description |
-|---|---|---|
-| POST | `/auth/login` | Obtain a JWT |
-| POST | `/v1/chat/completions` | Send a prompt (supports `stream=true` via SSE) |
-| GET | `/v1/usage` | Token and cost usage for the current tenant |
-| POST | `/admin/keys` | Create an API key |
-| PUT | `/admin/tenants/{id}/budget` | Set token limits and monthly budget |
-| GET | `/admin/incidents` | List incidents with AI summaries |
-| GET | `/admin/alerts/stream` | Live anomaly alerts (SSE) |
-| POST | `/admin/evals` | Run a prompt set against two models |
-| GET | `/admin/audit` | Audit log |
-
-**Example request**
-
+### Non-streaming chat completion with Idempotency-Key (using seeded dev key)
 ```bash
-curl -N http://localhost:8080/v1/chat/completions \
-  -H "Authorization: Bearer <api-key>" \
+curl -X POST http://localhost:8080/v1/chat/completions \
+  -H "Authorization: Bearer lgk_live_demo1234567890abcdef1234567890" \
+  -H "Idempotency-Key: req-demo-001" \
   -H "Content-Type: application/json" \
-  -d '{
-        "model": "auto",
-        "stream": true,
-        "messages": [{"role": "user", "content": "Explain circuit breakers in one paragraph."}]
-      }'
+  -d '{"model":"mock-only","temperature":0,"messages":[{"role":"user","content":"What is the capital of France?"}]}'
 ```
 
-Response headers include `X-Cache: HIT|MISS`, `X-Provider`, and `X-Cost-USD`.
+### Streaming SSE completion
+```bash
+curl -N -X POST http://localhost:8080/v1/chat/completions \
+  -H "Authorization: Bearer lgk_live_demo1234567890abcdef1234567890" \
+  -H "Accept: text/event-stream" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"mock-only","stream":true,"messages":[{"role":"user","content":"Stream a short response"}]}'
+```
+
+### Run Incident Analyzer (`ROLE_ADMIN`)
+```bash
+curl -X POST http://localhost:8080/admin/incidents/analyze \
+  -H "Authorization: Bearer lgk_admin_dev_token" \
+  -H "Content-Type: application/json" \
+  -d '{"from":"2026-12-20T00:00:00Z","to":"2026-12-20T23:59:59Z"}'
+```
+
+### Purge Semantic Cache (`ROLE_ADMIN`)
+```bash
+curl -X DELETE http://localhost:8080/admin/cache \
+  -H "Authorization: Bearer lgk_admin_dev_token"
+```
 
 ---
 
-## Admin Console
-
-React + TypeScript app with these pages:
-
-| Page | Purpose |
-|---|---|
-| Login | JWT login with role-based UI |
-| Dashboard | Cost per tenant, tokens, p95 latency, cache hit rate, error rate |
-| Playground | Streamed replies, with cache hit or miss, cost, latency, and provider shown |
-| Live Alerts | Real-time anomaly feed over SSE |
-| Incidents | AI root-cause summary, suggested fix, similar past incidents |
-| Keys and Budgets | Manage API keys, token limits and budgets |
-| Eval Compare | Compare two models on the same prompts |
-| Audit Log | Who did what, and when |
-
-Types are generated from the backend OpenAPI spec to keep frontend and backend in sync:
+## Testing & Load Tests
 
 ```bash
-npm run generate:api
+# Backend (server/): unit, contract, security, evaluation, and Testcontainers suites
+cd server && ./mvnw test
+
+# Frontend (client/): lint, strict typecheck, Vitest unit tests, and production build
+cd client && npm run lint && npm run typecheck && npm test && npm run build
+
+# k6 fairness & gateway overhead benchmarks
+k6 run loadtest/rate-limit-fairness.js
+k6 run loadtest/gateway-overhead.js
+
+# Incident simulators
+k6 run loadtest/sim-provider-outage.js
+k6 run loadtest/sim-rate-limit-storm.js
+k6 run loadtest/sim-cache-problem.js
+k6 run loadtest/sim-latency-spike.js
 ```
 
----
-
-## Design Decisions and Trade-offs
-
-- **Why Kafka for usage events?** Decouples the request path from analytics, so a slow analyzer never slows user requests, and events can be replayed.
-- **Why a sliding window or token bucket in Redis, and why Lua?** The check and the update must be atomic, otherwise concurrent requests can exceed the limit.
-- **Semantic cache correctness.** A wrong cache hit returns a wrong answer. Hits require a similarity threshold, are scoped per tenant and per model, and expire with a TTL.
-- **Reactive vs blocking.** Streaming responses hold connections open, so the gateway uses WebFlux (or virtual threads) to avoid exhausting threads.
-- **JWT with SSE.** The browser's native `EventSource` cannot send an `Authorization` header, so the UI uses `fetch-event-source` (or a short-lived stream token).
-- **False-positive control for alerts.** Anomaly rules use sliding windows and cooldowns to avoid alert storms.
-- **Why pgvector instead of a dedicated vector DB?** One less system to run, and transactional consistency with the rest of the data.
+See [docs/benchmarks.md](docs/benchmarks.md), [docs/openapi.yaml](docs/openapi.yaml), and [docs/adr/](docs/adr/).
 
 ---
 
-## Load Test Results
+## Deployment (Kubernetes)
 
-Benchmarks will be published here after the core gateway is complete.
-
-| Metric | Result |
-|---|---|
-| Sustained throughput | Coming soon |
-| p95 latency (cache miss) | Coming soon |
-| p95 latency (cache hit) | Coming soon |
-| Cache hit rate | Coming soon |
-| Simulated LLM cost reduction | Coming soon |
-| Failover time after provider failure | Coming soon |
-| Anomaly detection latency | Coming soon |
-
-Load tests are written with k6 and will live in `loadtest/`:
+Hardened manifests live in `deploy/k8s/` (non-root `10001`, `readOnlyRootFilesystem: true`, dropped capabilities, startup/readiness/liveness probes, graceful shutdown, and egress-restricted `NetworkPolicy`):
 
 ```bash
-k6 run loadtest/gateway.js
+kubectl apply -f deploy/k8s/namespace.yaml
+kubectl apply -f deploy/k8s/configmap.yaml
+# Replace placeholders in secret.example.yaml via your secret manager first
+kubectl apply -f deploy/k8s/deployment.yaml
+kubectl apply -f deploy/k8s/service.yaml
+kubectl apply -f deploy/k8s/client-deployment.yaml
+kubectl apply -f deploy/k8s/client-service.yaml
+kubectl apply -f deploy/k8s/ingress.yaml
+kubectl apply -f deploy/k8s/networkpolicy.yaml
 ```
-
----
-
-## Testing
-
-```bash
-# backend unit and integration tests (Testcontainers starts Postgres, Redis, Kafka)
-cd backend && ./mvnw verify
-
-# frontend tests
-cd frontend && npm test
-```
-
----
-
-## Deployment
-
-**Docker Compose** is the quickest way to run everything locally.
-
-**Kubernetes** manifests will live in `k8s/`:
-
-```bash
-kubectl apply -f k8s/namespace.yaml
-kubectl apply -f k8s/
-```
-
-Includes Deployments, Services, ConfigMaps, Secrets, and a HorizontalPodAutoscaler for the API.
-
----
-
-## Project Structure
-
-```
-tokentoll/
-├── backend/
-│   ├── tokentoll-api/        # gateway, auth, rate limiting, cache, routing
-│   └── tokentoll-analyzer/   # Kafka consumer, anomaly detection, AI incidents
-├── frontend/                 # React + TypeScript admin console
-├── k8s/                      # Kubernetes manifests
-├── loadtest/                 # k6 scripts
-├── docs/                     # architecture diagram, screenshots
-├── docker-compose.yml
-├── .env.example
-└── README.md
-```
-
----
-
-## Roadmap
-
-- [ ] Gateway core with request logging
-- [ ] Provider routing and Resilience4j failover
-- [ ] Redis token-based rate limiting and budgets
-- [ ] Semantic cache (pgvector)
-- [ ] Kafka usage events and anomaly detection
-- [ ] AI incident analyzer (Spring AI + RAG)
-- [ ] SSE live alerts
-- [ ] React admin console
-- [ ] Docker Compose, Kubernetes, CI
-- [ ] Load test results and demo video
-
-Future ideas: agent orchestration layer, per-tenant model allow-lists, prompt versioning, OpenTelemetry tracing.
-
----
-
-## License
-
-Released under the MIT License. See the `LICENSE` file for details.
-
----
-
-## Author
-
-**Ashutosh**
