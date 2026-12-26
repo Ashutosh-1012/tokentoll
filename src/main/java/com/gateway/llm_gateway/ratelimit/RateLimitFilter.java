@@ -80,6 +80,7 @@ public class RateLimitFilter extends OncePerRequestFilter {
         this.validator = validator;
         this.gatewayTracing = gatewayTracing != null ? gatewayTracing : GatewayTracing.noop();
     }
+
     @Override
     protected boolean shouldNotFilter(HttpServletRequest request) {
         String path = request.getRequestURI();
@@ -87,6 +88,7 @@ public class RateLimitFilter extends OncePerRequestFilter {
                 || path.startsWith("/admin")
                 || path.startsWith("/swagger-ui")
                 || path.startsWith("/v3/api-docs")
+                || path.equals("/v1/models")
                 || path.equals("/openapi.yaml")
                 || path.equals("/error");
     }

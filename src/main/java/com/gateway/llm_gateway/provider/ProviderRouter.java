@@ -3,6 +3,8 @@ package com.gateway.llm_gateway.provider;
 import com.gateway.llm_gateway.config.GatewayProperties.ModelTarget;
 import com.gateway.llm_gateway.dto.ChatCompletionRequest;
 import com.gateway.llm_gateway.dto.ChatCompletionResponse;
+import com.gateway.llm_gateway.observability.GatewayMetricsService;
+import com.gateway.llm_gateway.observability.GatewayTracing;
 import com.gateway.llm_gateway.provider.ProviderException.ErrorCategory;
 import io.github.resilience4j.bulkhead.Bulkhead;
 import io.github.resilience4j.bulkhead.BulkheadRegistry;
@@ -11,6 +13,7 @@ import io.github.resilience4j.circuitbreaker.CircuitBreakerRegistry;
 import io.github.resilience4j.retry.Retry;
 import io.github.resilience4j.retry.RetryRegistry;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
@@ -43,6 +46,8 @@ public class ProviderRouter {
     private final CircuitBreakerRegistry circuitBreakerRegistry;
     private final RetryRegistry retryRegistry;
     private final BulkheadRegistry bulkheadRegistry;
+    private final GatewayMetricsService metricsService;
+    private final GatewayTracing gatewayTracing;
 
     public ProviderRouter(List<ProviderAdapter> adapters,
                           ModelAliasResolver modelAliasResolver,
@@ -50,6 +55,19 @@ public class ProviderRouter {
                           CircuitBreakerRegistry circuitBreakerRegistry,
                           RetryRegistry retryRegistry,
                           BulkheadRegistry bulkheadRegistry) {
+        this(adapters, modelAliasResolver, healthChecker, circuitBreakerRegistry,
+                retryRegistry, bulkheadRegistry, GatewayMetricsService.noop(), GatewayTracing.noop());
+    }
+
+    @Autowired
+    public ProviderRouter(List<ProviderAdapter> adapters,
+                          ModelAliasResolver modelAliasResolver,
+                          ProviderHealthChecker healthChecker,
+                          CircuitBreakerRegistry circuitBreakerRegistry,
+                          RetryRegistry retryRegistry,
+                          BulkheadRegistry bulkheadRegistry,
+                          GatewayMetricsService metricsService,
+                          GatewayTracing gatewayTracing) {
         this.adaptersById = adapters.stream()
                 .collect(Collectors.toMap(ProviderAdapter::getProviderId, Function.identity(), (a, b) -> a));
         this.modelAliasResolver = modelAliasResolver;
@@ -57,13 +75,20 @@ public class ProviderRouter {
         this.circuitBreakerRegistry = circuitBreakerRegistry;
         this.retryRegistry = retryRegistry;
         this.bulkheadRegistry = bulkheadRegistry;
+        this.metricsService = metricsService != null ? metricsService : GatewayMetricsService.noop();
+        this.gatewayTracing = gatewayTracing != null ? gatewayTracing : GatewayTracing.noop();
 
         log.info("ProviderRouter initialized with adapters: {}", adaptersById.keySet());
     }
 
     public RouteResult<ChatCompletionResponse> route(ChatCompletionRequest request) {
-        List<ModelTarget> candidates = modelAliasResolver.resolveCandidates(request.getModel());
+        return route(request, null);
+    }
+
+    public RouteResult<ChatCompletionResponse> route(ChatCompletionRequest request, String routingStrategyOverride) {
+        List<ModelTarget> candidates = modelAliasResolver.resolveCandidates(request.getModel(), routingStrategyOverride);
         int failovers = 0;
+        String lastFailedProvider = null;
         ProviderException lastException = null;
 
         for (ModelTarget target : candidates) {
@@ -90,12 +115,21 @@ public class ProviderRouter {
                 continue;
             }
 
+            if (lastFailedProvider != null) {
+                metricsService.recordFailover(lastFailedProvider, providerId);
+            }
+
             long startNanos = System.nanoTime();
             try {
                 Retry retry = retryRegistry.retry(providerId);
-                ChatCompletionResponse response = Retry.decorateSupplier(
-                        retry, () -> adapter.complete(request, target.getModel())
-                ).get();
+                ChatCompletionResponse response = gatewayTracing.inSpan(
+                        "provider_call",
+                        Map.of("provider", metricsService.boundProvider(providerId),
+                                "model", metricsService.boundModel(target.getModel())),
+                        () -> Retry.decorateSupplier(
+                                retry, () -> adapter.complete(request, target.getModel())
+                        ).get()
+                );
 
                 cb.onSuccess(System.nanoTime() - startNanos, TimeUnit.NANOSECONDS);
                 healthChecker.recordSuccess(providerId);
@@ -109,6 +143,7 @@ public class ProviderRouter {
                     throw pe; // Client 400 error: never fail over
                 }
                 lastException = pe;
+                lastFailedProvider = providerId;
                 failovers++;
             } finally {
                 bulkhead.onComplete();
@@ -127,8 +162,15 @@ public class ProviderRouter {
     }
 
     public RouteResult<Void> routeStream(ChatCompletionRequest request, StreamTarget target) {
-        List<ModelTarget> candidates = modelAliasResolver.resolveCandidates(request.getModel());
+        return routeStream(request, target, null);
+    }
+
+    public RouteResult<Void> routeStream(ChatCompletionRequest request,
+                                         StreamTarget target,
+                                         String routingStrategyOverride) {
+        List<ModelTarget> candidates = modelAliasResolver.resolveCandidates(request.getModel(), routingStrategyOverride);
         int failovers = 0;
+        String lastFailedProvider = null;
 
         for (ModelTarget candidate : candidates) {
             String providerId = candidate.getProvider();
@@ -150,9 +192,19 @@ public class ProviderRouter {
                 continue;
             }
 
+            if (lastFailedProvider != null) {
+                metricsService.recordFailover(lastFailedProvider, providerId);
+            }
+
             long startNanos = System.nanoTime();
             try {
-                adapter.stream(request, candidate.getModel(), target);
+                gatewayTracing.inSpan(
+                        "provider_call",
+                        Map.of("provider", metricsService.boundProvider(providerId),
+                                "model", metricsService.boundModel(candidate.getModel()),
+                                "stream", "true"),
+                        () -> adapter.stream(request, candidate.getModel(), target)
+                );
                 cb.onSuccess(System.nanoTime() - startNanos, TimeUnit.NANOSECONDS);
                 healthChecker.recordSuccess(providerId);
                 return new RouteResult<>(null, providerId, failovers);
@@ -166,6 +218,7 @@ public class ProviderRouter {
                     target.failMidStream(pe.getMessage());
                     return new RouteResult<>(null, providerId, failovers);
                 }
+                lastFailedProvider = providerId;
                 failovers++;
             } finally {
                 bulkhead.onComplete();

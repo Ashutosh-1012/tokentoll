@@ -7,6 +7,8 @@ import com.gateway.llm_gateway.dto.ChatCompletionRequest;
 import com.gateway.llm_gateway.dto.ChatCompletionResponse;
 import com.gateway.llm_gateway.dto.Usage;
 import com.gateway.llm_gateway.entity.Tenant;
+import com.gateway.llm_gateway.idempotency.IdempotencyService;
+import com.gateway.llm_gateway.idempotency.IdempotencyService.ClaimResult;
 import com.gateway.llm_gateway.logging.AsyncUsageLogger;
 import com.gateway.llm_gateway.observability.GatewayMetricsService;
 import com.gateway.llm_gateway.observability.GatewayTracing;
@@ -57,6 +59,7 @@ public class ChatCompletionController {
     private final SemanticCacheService semanticCacheService;
     private final GatewayMetricsService metricsService;
     private final GatewayTracing gatewayTracing;
+    private final IdempotencyService idempotencyService;
 
     public ChatCompletionController(ProviderRouter providerRouter,
                                     AsyncUsageLogger asyncUsageLogger,
@@ -64,7 +67,19 @@ public class ChatCompletionController {
                                     TokenEstimator tokenEstimator,
                                     SemanticCacheService semanticCacheService) {
         this(providerRouter, asyncUsageLogger, rateLimiterService, tokenEstimator,
-                semanticCacheService, GatewayMetricsService.noop(), GatewayTracing.noop());
+                semanticCacheService, GatewayMetricsService.noop(), GatewayTracing.noop(),
+                IdempotencyService.noop());
+    }
+
+    public ChatCompletionController(ProviderRouter providerRouter,
+                                    AsyncUsageLogger asyncUsageLogger,
+                                    RateLimiterService rateLimiterService,
+                                    TokenEstimator tokenEstimator,
+                                    SemanticCacheService semanticCacheService,
+                                    GatewayMetricsService metricsService,
+                                    GatewayTracing gatewayTracing) {
+        this(providerRouter, asyncUsageLogger, rateLimiterService, tokenEstimator,
+                semanticCacheService, metricsService, gatewayTracing, IdempotencyService.noop());
     }
 
     @Autowired
@@ -74,7 +89,8 @@ public class ChatCompletionController {
                                     TokenEstimator tokenEstimator,
                                     SemanticCacheService semanticCacheService,
                                     GatewayMetricsService metricsService,
-                                    GatewayTracing gatewayTracing) {
+                                    GatewayTracing gatewayTracing,
+                                    IdempotencyService idempotencyService) {
         this.providerRouter = providerRouter;
         this.asyncUsageLogger = asyncUsageLogger;
         this.rateLimiterService = rateLimiterService;
@@ -82,6 +98,7 @@ public class ChatCompletionController {
         this.semanticCacheService = semanticCacheService;
         this.metricsService = metricsService != null ? metricsService : GatewayMetricsService.noop();
         this.gatewayTracing = gatewayTracing != null ? gatewayTracing : GatewayTracing.noop();
+        this.idempotencyService = idempotencyService != null ? idempotencyService : IdempotencyService.noop();
     }
 
     @PostMapping(
@@ -93,6 +110,7 @@ public class ChatCompletionController {
             @Valid @RequestBody ChatCompletionRequest request,
             @RequestHeader(value = HttpHeaders.CACHE_CONTROL, required = false) String cacheControl,
             @RequestHeader(value = "X-Gateway-Routing-Strategy", required = false) String routingStrategy,
+            @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey,
             HttpServletRequest httpRequest,
             HttpServletResponse httpResponse) {
 
@@ -116,11 +134,74 @@ public class ChatCompletionController {
 
         long startMs = System.currentTimeMillis();
 
-        CacheLookupResult cacheResult = gatewayTracing.inSpan(
-                "cache_lookup",
-                Map.of("model", metricsService.boundModel(request.getModel())),
-                () -> semanticCacheService.lookup(tenant, request, cacheControl)
-        );
+        ClaimResult claim;
+        try {
+            claim = idempotencyService.begin(tenant, idempotencyKey, request);
+        } catch (IllegalArgumentException e) {
+            OptionalLong refundedTpm = rateLimiterService.refundAll(tenant, reservation);
+            refreshRemainingTokensHeader(httpResponse, refundedTpm);
+            return buildSimpleErrorResponse(400, "invalid_request", e.getMessage(), requestId, httpResponse, null);
+        }
+
+        if (claim.status() == IdempotencyService.Status.MISMATCH) {
+            OptionalLong refundedTpm = rateLimiterService.refundAll(tenant, reservation);
+            refreshRemainingTokensHeader(httpResponse, refundedTpm);
+            return buildSimpleErrorResponse(
+                    422,
+                    "idempotency_key_reused",
+                    "Idempotency-Key was already used with a different request payload.",
+                    requestId,
+                    httpResponse,
+                    null
+            );
+        }
+
+        if (claim.status() == IdempotencyService.Status.CONFLICT) {
+            OptionalLong refundedTpm = rateLimiterService.refundAll(tenant, reservation);
+            refreshRemainingTokensHeader(httpResponse, refundedTpm);
+            return buildSimpleErrorResponse(
+                    409,
+                    "idempotency_conflict",
+                    "A request with this Idempotency-Key is currently in progress. Retry shortly.",
+                    requestId,
+                    httpResponse,
+                    1
+            );
+        }
+
+        if (claim.status() == IdempotencyService.Status.REPLAY) {
+            IdempotencyService.StoredRecord stored = claim.replayedRecord();
+            int latencyMs = (int) (System.currentTimeMillis() - startMs);
+            OptionalLong refundedTpm = rateLimiterService.refundAll(tenant, reservation);
+            refreshRemainingTokensHeader(httpResponse, refundedTpm);
+
+            String replayCache = stored.cacheStatus() != null ? stored.cacheStatus() : "BYPASS";
+            metricsService.recordRequest(stored.providerId() != null ? stored.providerId() : "cache",
+                    request.getModel(), 200, replayCache, latencyMs);
+
+            HttpHeaders headers = buildCommonHeaders(
+                    requestId, stored.providerId(), stored.failovers(), tenant, replayCache, decision, httpResponse);
+            headers.set("Idempotency-Key", claim.clientKey());
+            headers.set("X-Idempotency-Replayed", "true");
+            if (stored.similarity() != null) {
+                headers.set("X-Cache-Similarity", String.format(Locale.ROOT, "%.4f", stored.similarity()));
+            }
+            return ResponseEntity.ok().headers(headers).body(stored.response());
+        }
+
+        CacheLookupResult cacheResult;
+        try {
+            cacheResult = gatewayTracing.inSpan(
+                    "cache_lookup",
+                    Map.of("model", metricsService.boundModel(request.getModel())),
+                    () -> semanticCacheService.lookup(tenant, request, cacheControl)
+            );
+        } catch (RuntimeException e) {
+            if (claim.status() == IdempotencyService.Status.ACQUIRED) {
+                idempotencyService.release(claim.redisKey());
+            }
+            throw e;
+        }
         if (cacheResult.isHit()) {
             int latencyMs = (int) (System.currentTimeMillis() - startMs);
             OptionalLong refundedTpm = rateLimiterService.refundAll(tenant, reservation);
@@ -128,7 +209,16 @@ public class ChatCompletionController {
 
             metricsService.recordRequest("cache", request.getModel(), 200, "HIT", latencyMs);
 
+            if (claim.status() == IdempotencyService.Status.ACQUIRED) {
+                idempotencyService.complete(claim.redisKey(), claim.requestHash(),
+                        cacheResult.response(), null, "HIT", cacheResult.similarity(), 0);
+            }
+
             HttpHeaders headers = buildCommonHeaders(requestId, null, 0, tenant, "HIT", decision, httpResponse);
+            if (claim.status() == IdempotencyService.Status.ACQUIRED) {
+                headers.set("Idempotency-Key", claim.clientKey());
+                headers.set("X-Idempotency-Replayed", "false");
+            }
             if (cacheResult.similarity() != null) {
                 headers.set("X-Cache-Similarity", String.format(Locale.ROOT, "%.4f", cacheResult.similarity()));
             }
@@ -170,8 +260,17 @@ public class ChatCompletionController {
             metricsService.recordRequest(result.providerId(), request.getModel(), 200, cacheStatus, latencyMs);
             metricsService.recordTokenUsage(result.providerId(), request.getModel(), promptTokens, completionTokens);
 
+            if (claim.status() == IdempotencyService.Status.ACQUIRED) {
+                idempotencyService.complete(claim.redisKey(), claim.requestHash(),
+                        response, result.providerId(), cacheStatus, null, result.failovers());
+            }
+
             HttpHeaders headers = buildCommonHeaders(requestId, result.providerId(),
                     result.failovers(), tenant, cacheStatus, decision, httpResponse);
+            if (claim.status() == IdempotencyService.Status.ACQUIRED) {
+                headers.set("Idempotency-Key", claim.clientKey());
+                headers.set("X-Idempotency-Replayed", "false");
+            }
             if (routingStrategy != null && !routingStrategy.isBlank()) {
                 headers.set("X-Gateway-Routing-Strategy", routingStrategy.trim().toLowerCase(Locale.ROOT));
             }
@@ -202,6 +301,9 @@ public class ChatCompletionController {
                     .body(response);
 
         } catch (ProviderException e) {
+            if (claim.status() == IdempotencyService.Status.ACQUIRED) {
+                idempotencyService.release(claim.redisKey());
+            }
             int latencyMs = (int) (System.currentTimeMillis() - startMs);
             log.error("Request {} failed for tenant {}: {}", requestId, tenantName(tenant), e.getMessage());
 
@@ -220,6 +322,11 @@ public class ChatCompletionController {
             }
 
             return errorResponse;
+        } catch (RuntimeException e) {
+            if (claim.status() == IdempotencyService.Status.ACQUIRED) {
+                idempotencyService.release(claim.redisKey());
+            }
+            throw e;
         }
     }
 
@@ -317,6 +424,26 @@ public class ChatCompletionController {
                 .completionTokens(completionTokens)
                 .totalTokens(promptTokens + completionTokens)
                 .build();
+    }
+
+    private ResponseEntity<Map<String, Object>> buildSimpleErrorResponse(int status,
+                                                                         String type,
+                                                                         String message,
+                                                                         String requestId,
+                                                                         HttpServletResponse httpResponse,
+                                                                         Integer retryAfterSeconds) {
+        ResponseEntity.BodyBuilder builder = ResponseEntity.status(status);
+        if (httpResponse == null || httpResponse.getHeader("X-Request-Id") == null) {
+            builder.header("X-Request-Id", requestId);
+        }
+        if (retryAfterSeconds != null) {
+            builder.header(HttpHeaders.RETRY_AFTER, String.valueOf(retryAfterSeconds));
+        }
+        Map<String, Object> error = new LinkedHashMap<>();
+        error.put("type", type);
+        error.put("message", message);
+        error.put("request_id", requestId);
+        return builder.body(Map.of("error", error));
     }
 
     private ResponseEntity<Map<String, Object>> buildProviderErrorResponse(String requestId,

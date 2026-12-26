@@ -20,6 +20,11 @@ import java.util.Map;
  *   gateway.resilience.*  -> circuit breaker, jittered retry, and bulkhead limits
  *   gateway.admin.*       -> admin plane authentication token
  *   gateway.rate-limit.*  -> Redis token-bucket rate limiting and monthly budgets
+ *   gateway.cache.*       -> pgvector semantic cache & embedding settings
+ *   gateway.incidents.*   -> RAG incident analyzer & scheduled digest settings
+ *   gateway.security.*    -> hardening limits (JSON depth, failed-auth IP cap)
+ *   gateway.kafka.*       -> Kafka usage events & anomaly detection (Phase 9)
+ *   gateway.routing.*     -> priority vs cost-aware routing strategy (Phase 9)
  */
 @Component
 @ConfigurationProperties(prefix = "gateway")
@@ -35,7 +40,10 @@ public class GatewayProperties {
     private Cache cache = new Cache();
     private Incidents incidents = new Incidents();
     private Security security = new Security();
+    private Kafka kafka = new Kafka();
+    private Routing routing = new Routing();
     private Retention retention = new Retention();
+    private Idempotency idempotency = new Idempotency();
 
     @Data
     @NoArgsConstructor
@@ -97,12 +105,12 @@ public class GatewayProperties {
     @Data
     public static class RateLimit {
         private boolean enabled = true;
-        private int maxRequestBytes = 1_048_576;
+        private int maxRequestBytes = 1_048_576; // 1 MB (security-and-failure-scenarios.md B3)
         private int defaultCompletionTokens = 512;
         private boolean redisFallbackEnabled = true;
         private double redisFallbackScale = 0.5;
         private long budgetFlushIntervalMs = 5000;
-        private long budgetKeyTtlSeconds = 3_888_000L;
+        private long budgetKeyTtlSeconds = 3_888_000L; // 45 days
     }
 
     @Data
@@ -113,11 +121,19 @@ public class GatewayProperties {
         private long ttlSeconds = 3600;
         private long lookupTimeoutMs = 150;
         private boolean piiGuardEnabled = true;
+
+        /**
+         * Embedding backend: "auto" (OpenAI if key set, else local), "openai", "ollama", or "local".
+         */
         private String embeddingProvider = "auto";
         private String openaiEmbeddingModel = "text-embedding-3-small";
         private String ollamaEmbeddingModel = "nomic-embed-text";
         private int embeddingTimeoutMs = 200;
         private int embeddingDimensions = 1536;
+
+        /**
+         * Tenant names for which semantic caching is disabled for sensitive workloads.
+         */
         private List<String> disabledTenants = List.of();
     }
 
@@ -148,10 +164,43 @@ public class GatewayProperties {
     }
 
     @Data
+    public static class Kafka {
+        private boolean enabled = false;
+        private String usageTopic = "llm-gateway-usage-events";
+        private String anomalyTopic = "llm-gateway-anomaly-alerts";
+        private String consumerGroup = "llm-gateway-anomaly-detector";
+        private int windowSeconds = 60;
+        private int minSamples = 10;
+        private double errorRateThreshold = 0.20;
+        private double rateLimitThreshold = 0.30;
+        private int latencyP95ThresholdMs = 2000;
+        private long costSpikeTokensThreshold = 50_000L;
+        private boolean autoAnalyzeEnabled = true;
+        private int autoAnalyzeCooldownSeconds = 120;
+    }
+
+    @Data
+    public static class Routing {
+        /**
+         * Routing strategy: "priority" (default DB priority order) or "cost"
+         * (lowest cost_per_1k_input + cost_per_1k_output first).
+         */
+        private String strategy = "priority";
+    }
+
+    @Data
     public static class Retention {
         private boolean enabled = true;
         private int requestLogsDays = 30;
         private int batchSize = 5000;
         private long cleanupIntervalMs = 600_000L; // 10 minutes
+    }
+
+    @Data
+    public static class Idempotency {
+        private boolean enabled = true;
+        private long ttlSeconds = 86_400L; // 24 hours
+        private long inProgressTtlSeconds = 60L;
+        private int maxKeyLength = 128;
     }
 }
