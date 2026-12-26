@@ -42,6 +42,13 @@ paths:
         - tenantApiKey: []
       parameters:
         - $ref: '#/components/parameters/CacheControl'
+        - name: Idempotency-Key
+          in: header
+          required: false
+          description: Optional per-tenant idempotency key (up to 128 chars) for safe retries without double billing.
+          schema:
+            type: string
+            maxLength: 128
       requestBody:
         required: true
         content:
@@ -66,6 +73,9 @@ paths:
               $ref: '#/components/headers/XRequestId'
             X-Cache:
               $ref: '#/components/headers/XCache'
+            X-Idempotency-Replayed:
+              description: Whether the response was replayed from a completed Idempotency-Key record
+              schema: { type: string, enum: ["true", "false"] }
             X-Cache-Similarity:
               $ref: '#/components/headers/XCacheSimilarity'
             X-Gateway-Provider:
@@ -94,7 +104,20 @@ paths:
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
+        '409':
+          description: Request with the same Idempotency-Key is currently in progress
+          headers:
+            Retry-After:
+              $ref: '#/components/headers/RetryAfter'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
         '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '422':
+          description: Idempotency-Key was reused with a different request payload
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
         '429': { $ref: '#/components/responses/RateLimited' }
         '500': { $ref: '#/components/responses/InternalError' }
         '502': { $ref: '#/components/responses/BadGateway' }
@@ -129,6 +152,18 @@ paths:
         '429': { $ref: '#/components/responses/RateLimited' }
         '502': { $ref: '#/components/responses/BadGateway' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
+
+  /v1/models:
+    get:
+      tags: [Gateway]
+      operationId: listModels
+      summary: List configured logical model aliases and embedding models
+      security:
+        - tenantApiKey: []
+      responses:
+        '200':
+          description: OpenAI-compatible model list
+        '401': { $ref: '#/components/responses/Unauthorized' }
 
   /admin/tenants:
     post:
@@ -346,7 +381,7 @@ paths:
       - name: providerId
         in: path
         required: true
-        schema: { type: string, format: uuid }
+        schema: { type: string }
     patch:
       tags: [Providers]
       operationId: updateProvider
@@ -370,6 +405,69 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
 
+  /admin/providers/{providerId}/reset:
+    parameters:
+      - name: providerId
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      tags: [Providers]
+      operationId: resetProviderCircuit
+      summary: Reset a provider's circuit breaker and clear temporary 429 backoff
+      security:
+        - adminToken: []
+      responses:
+        '200':
+          description: Updated provider view after circuit reset
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Provider'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /admin/system/info:
+    get:
+      tags: [Providers]
+      operationId: getSystemInfo
+      summary: Live non-secret runtime configuration and feature flags for the Admin Console
+      security:
+        - adminToken: []
+      responses:
+        '200':
+          description: Runtime gateway configuration
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /admin/usage/summary:
+    get:
+      tags: [Tenants]
+      operationId: getGlobalUsageSummary
+      summary: Aggregate cross-tenant usage, cache hit ratio, p95 latency, and estimated cost
+      security:
+        - adminToken: []
+      parameters:
+        - name: from
+          in: query
+          required: false
+          schema: { type: string, format: date-time }
+        - name: to
+          in: query
+          required: false
+          schema: { type: string, format: date-time }
+        - name: groupBy
+          in: query
+          schema: { type: string, enum: [hour, day], default: hour }
+      responses:
+        '200':
+          description: Global usage summary
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UsageReport'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
   /admin/health/providers:
     get:
       tags: [Providers]
@@ -386,6 +484,37 @@ paths:
                 type: array
                 items:
                   $ref: '#/components/schemas/ProviderHealth'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /admin/cache:
+    delete:
+      tags: [Providers]
+      operationId: purgeSemanticCache
+      summary: Purge semantic cache entries
+      security:
+        - adminToken: []
+      parameters:
+        - name: tenantId
+          in: query
+          required: false
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Purge summary
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /admin/cache/stats:
+    get:
+      tags: [Providers]
+      operationId: getSemanticCacheStats
+      summary: Get active entry count and cumulative hit count for the semantic cache
+      security:
+        - adminToken: []
+      responses:
+        '200':
+          description: Cache stats
         '401': { $ref: '#/components/responses/Unauthorized' }
 
   /admin/incidents/analyze:
@@ -439,6 +568,71 @@ paths:
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
+
+  /admin/incidents/digests/run:
+    post:
+      tags: [Incidents]
+      operationId: runIncidentDigest
+      summary: Trigger immediate aggregation of request_logs into an incident digest
+      security:
+        - adminToken: []
+      parameters:
+        - name: from
+          in: query
+          required: false
+          schema: { type: string, format: date-time }
+        - name: to
+          in: query
+          required: false
+          schema: { type: string, format: date-time }
+      responses:
+        '200':
+          description: Digest generation result
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /admin/anomalies:
+    get:
+      tags: [Incidents]
+      operationId: listAnomalyAlerts
+      summary: List recent Kafka anomaly alerts and auto-triggered incident analyses
+      security:
+        - adminToken: []
+      responses:
+        '200':
+          description: Recent anomaly alerts
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    delete:
+      tags: [Incidents]
+      operationId: clearAnomalyAlerts
+      summary: Clear retained anomaly alert history
+      security:
+        - adminToken: []
+      responses:
+        '200':
+          description: Cleared
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /admin/anomalies/simulate:
+    post:
+      tags: [Incidents]
+      operationId: simulateAnomaly
+      summary: Inject synthetic usage events to simulate anomaly detection and auto-analysis
+      security:
+        - adminToken: []
+      parameters:
+        - name: type
+          in: query
+          schema:
+            type: string
+            enum: [ERROR_BURST, RATE_LIMIT_STORM, LATENCY_SPIKE, COST_SPIKE]
+        - name: count
+          in: query
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: Simulation summary
+        '401': { $ref: '#/components/responses/Unauthorized' }
 
 components:
   securitySchemes:
