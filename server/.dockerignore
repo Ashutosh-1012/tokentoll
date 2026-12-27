@@ -1,0 +1,13 @@
+target/
+.git/
+.github/
+.env
+*.log
+loadtest/
+deploy/
+docs/adr/
+docs/*.md
+README.md
+plan.md
+PROJECT_STATUS.md
+create-github-issues.sh
