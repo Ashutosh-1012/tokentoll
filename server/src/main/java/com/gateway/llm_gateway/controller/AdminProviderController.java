@@ -1,12 +1,14 @@
 package com.gateway.llm_gateway.controller;
 
 import com.gateway.llm_gateway.entity.Provider;
+import com.gateway.llm_gateway.provider.ModelAliasResolver;
 import com.gateway.llm_gateway.provider.ProviderHealthChecker;
 import com.gateway.llm_gateway.provider.ProviderHealthChecker.ProviderHealthView;
 import com.gateway.llm_gateway.repository.ProviderRepository;
 import io.github.resilience4j.circuitbreaker.CircuitBreakerRegistry;
 import lombok.Data;
-import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.domain.Sort;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -22,12 +24,30 @@ import java.util.Map;
  */
 @RestController
 @RequestMapping("/admin")
-@RequiredArgsConstructor
+@Slf4j
 public class AdminProviderController {
 
     private final ProviderRepository providerRepository;
     private final CircuitBreakerRegistry circuitBreakerRegistry;
     private final ProviderHealthChecker healthChecker;
+    private final ModelAliasResolver modelAliasResolver;
+
+    public AdminProviderController(ProviderRepository providerRepository,
+                                   CircuitBreakerRegistry circuitBreakerRegistry,
+                                   ProviderHealthChecker healthChecker) {
+        this(providerRepository, circuitBreakerRegistry, healthChecker, null);
+    }
+
+    @Autowired
+    public AdminProviderController(ProviderRepository providerRepository,
+                                   CircuitBreakerRegistry circuitBreakerRegistry,
+                                   ProviderHealthChecker healthChecker,
+                                   ModelAliasResolver modelAliasResolver) {
+        this.providerRepository = providerRepository;
+        this.circuitBreakerRegistry = circuitBreakerRegistry;
+        this.healthChecker = healthChecker;
+        this.modelAliasResolver = modelAliasResolver;
+    }
 
     @GetMapping("/providers")
     public List<ProviderView> listProviders() {
@@ -62,7 +82,30 @@ public class AdminProviderController {
                         provider.setCostPer1kOutput(update.getCostPer1kOutput());
                     }
                     Provider saved = providerRepository.save(provider);
+                    if (modelAliasResolver != null) {
+                        modelAliasResolver.evictProviderCache();
+                    }
+                    log.info("AUDIT action=provider.update providerId={} enabled={} priority={}",
+                            saved.getId(), saved.getEnabled(), saved.getPriority());
                     return ResponseEntity.ok(toView(saved));
+                })
+                .orElseGet(() -> ResponseEntity.status(HttpStatus.NOT_FOUND).body(Map.of("error", Map.of(
+                        "type", "not_found",
+                        "message", "Provider not found: " + providerId
+                ))));
+    }
+
+    @PostMapping("/providers/{providerId}/reset")
+    public ResponseEntity<?> resetProviderCircuit(@PathVariable String providerId) {
+        return providerRepository.findById(providerId)
+                .<ResponseEntity<?>>map(provider -> {
+                    circuitBreakerRegistry.circuitBreaker(providerId).reset();
+                    healthChecker.resetProvider(providerId);
+                    if (modelAliasResolver != null) {
+                        modelAliasResolver.evictProviderCache();
+                    }
+                    log.info("AUDIT action=provider.circuit_reset providerId={}", providerId);
+                    return ResponseEntity.ok(toView(provider));
                 })
                 .orElseGet(() -> ResponseEntity.status(HttpStatus.NOT_FOUND).body(Map.of("error", Map.of(
                         "type", "not_found",

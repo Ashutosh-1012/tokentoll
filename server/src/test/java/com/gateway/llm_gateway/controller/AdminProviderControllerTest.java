@@ -79,4 +79,19 @@ class AdminProviderControllerTest {
         ResponseEntity<?> response = controller.updateProvider("mock", new AdminProviderController.ProviderUpdateRequest());
         assertEquals(HttpStatus.BAD_REQUEST, response.getStatusCode());
     }
+
+    @Test
+    @DisplayName("Resets circuit breaker and clears backoff for existing provider")
+    void resetsProviderCircuitBreaker() {
+        Provider existing = Provider.builder()
+                .id("mock").name("Mock Provider").priority(99).enabled(true).baseUrl("internal").build();
+        when(providerRepository.findById("mock")).thenReturn(Optional.of(existing));
+
+        ResponseEntity<?> response = controller.resetProviderCircuit("mock");
+
+        assertEquals(HttpStatus.OK, response.getStatusCode());
+        AdminProviderController.ProviderView view = (AdminProviderController.ProviderView) response.getBody();
+        assertNotNull(view);
+        assertEquals("CLOSED", view.circuitState());
+    }
 }

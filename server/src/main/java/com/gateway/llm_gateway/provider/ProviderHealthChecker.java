@@ -107,6 +107,12 @@ public class ProviderHealthChecker {
                 providerId, HealthState.DEGRADED, Instant.now(), error));
     }
 
+    public void resetProvider(String providerId) {
+        backoffUntil.remove(providerId);
+        snapshots.put(providerId, new ProviderHealthSnapshot(
+                providerId, HealthState.UP, Instant.now(), null));
+    }
+
     public List<ProviderHealthView> getHealthReport() {
         return adapters.stream().map(adapter -> {
             String providerId = adapter.getProviderId();
