@@ -1,8 +1,9 @@
 package com.gateway.llm_gateway.controller;
 
 import com.gateway.llm_gateway.cache.SemanticCacheService;
-import lombok.RequiredArgsConstructor;
+import com.gateway.llm_gateway.config.GatewayProperties;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -20,11 +21,22 @@ import java.util.UUID;
  */
 @RestController
 @RequestMapping("/admin/cache")
-@RequiredArgsConstructor
 @Slf4j
 public class AdminCacheController {
 
     private final SemanticCacheService semanticCacheService;
+    private final GatewayProperties gatewayProperties;
+
+    public AdminCacheController(SemanticCacheService semanticCacheService) {
+        this(semanticCacheService, null);
+    }
+
+    @Autowired
+    public AdminCacheController(SemanticCacheService semanticCacheService,
+                                GatewayProperties gatewayProperties) {
+        this.semanticCacheService = semanticCacheService;
+        this.gatewayProperties = gatewayProperties;
+    }
 
     /**
      * Purges semantic cache entries globally or for a single tenant.
@@ -51,14 +63,23 @@ public class AdminCacheController {
     }
 
     /**
-     * Returns active entry count and cumulative hit count for the semantic cache.
+     * Returns active entry count, cumulative hit count, and live cache policy config.
      */
     @GetMapping("/stats")
     public ResponseEntity<Map<String, Object>> getCacheStats() {
         SemanticCacheService.CacheStats stats = semanticCacheService.getStats();
-        return ResponseEntity.ok(Map.of(
-                "activeEntries", stats.activeEntries(),
-                "totalHits", stats.totalHits()
-        ));
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("activeEntries", stats.activeEntries());
+        body.put("totalHits", stats.totalHits());
+        if (gatewayProperties != null && gatewayProperties.getCache() != null) {
+            GatewayProperties.Cache cfg = gatewayProperties.getCache();
+            body.put("enabled", cfg.isEnabled());
+            body.put("similarityThreshold", cfg.getSimilarityThreshold());
+            body.put("maxTemperature", cfg.getMaxTemperature());
+            body.put("ttlSeconds", cfg.getTtlSeconds());
+            body.put("piiGuardEnabled", cfg.isPiiGuardEnabled());
+            body.put("embeddingProvider", cfg.getEmbeddingProvider());
+        }
+        return ResponseEntity.ok(body);
     }
 }
