@@ -82,7 +82,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Trivy filesystem vulnerability scan
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           scan-type: fs
           scan-ref: .
@@ -95,7 +95,7 @@ jobs:
           docker build -t llm-gateway-client:${{ github.sha }} ./client
 
       - name: Trivy scan server image
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: llm-gateway-server:${{ github.sha }}
           severity: HIGH,CRITICAL
@@ -103,7 +103,7 @@ jobs:
           exit-code: "1"
 
       - name: Trivy scan client image
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: llm-gateway-client:${{ github.sha }}
           severity: HIGH,CRITICAL
