@@ -93,6 +93,7 @@ class GatewayFullStackE2ETest {
 
         GatewayProperties props = new GatewayProperties();
         props.getCache().setEmbeddingProvider("local");
+        props.getCache().setLookupTimeoutMs(2000);
         props.getIncidents().setLlmProvider("local");
         SimpleMeterRegistry metrics = new SimpleMeterRegistry();
 
