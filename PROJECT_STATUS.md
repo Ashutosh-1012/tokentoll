@@ -223,18 +223,23 @@ com.gateway.llm_gateway
 │   ├── AdminAnomalyController.java      (/admin/anomalies)
 │   ├── AdminCacheController.java        (/admin/cache, /admin/cache/stats)
 │   ├── AdminIncidentController.java     (/admin/incidents/analyze, /ask, /digests/run)
-│   ├── AdminProviderController.java     (/admin/providers, /admin/health/providers)
+│   ├── AdminProviderController.java     (/admin/providers, /admin/health/providers, /reset)
+│   ├── AdminSystemController.java       (/admin/system/info, /admin/usage/summary)
 │   ├── AdminTenantController.java       (/admin/tenants, /keys, /usage)
-│   ├── ChatCompletionController.java    (JSON + SSE dual endpoints)
+│   ├── ChatCompletionController.java    (JSON + SSE dual endpoints + idempotency)
 │   ├── EmbeddingsController.java        (POST /v1/embeddings)
 │   ├── GlobalExceptionHandler.java      (uniform error envelope + 404 mapping)
+│   ├── ModelsController.java            (GET /v1/models)
 │   └── OpenApiSpecController.java       (@Profile("!prod") /openapi.yaml)
 ├── dto/
 │   ├── ChatCompletionRequest/Response, ChatMessage, Choice, Usage
 ├── entity/
 │   ├── Tenant, ApiKey, Provider (has baseUrl), RequestLog, TenantMonthlyUsage, TenantMonthlyUsageId
+├── idempotency/
+│   └── IdempotencyService.java          (Redis SET NX EX per-tenant replay/409/422)
 ├── logging/
 │   ├── AsyncUsageLogger.java            (@Async, LogEntry record)
+│   ├── DataRetentionJob.java            (@Scheduled TTL batch cleanup)
 │   └── TenantUsageService.java          (bucketed usage & p95 latency reporting)
 ├── ratelimit/
 │   ├── CachedBodyHttpServletRequest.java (size-bounded repeatable body wrapper)
