@@ -1,5 +1,7 @@
 # LLM Gateway
 
+[![CI](https://github.com/Ashutosh-1012/tokentoll/actions/workflows/ci.yml/badge.svg)](https://github.com/Ashutosh-1012/tokentoll/actions/workflows/ci.yml)
+
 > Multi-tenant LLM gateway built with **Java 21 (Virtual Threads)**, **Spring Boot 3.3.5**, **PostgreSQL 16 + pgvector**, **Redis 7**, **Resilience4j**, **Micrometer / OpenTelemetry**, **Prometheus**, and **Grafana**.
 
 ---
