@@ -42,3 +42,10 @@ Executed against real `pgvector/pgvector:pg16` with Flyway `V1`–`V5`, all 4 ru
 - `loadtest/rate-limit-fairness.js` — 3-tenant fairness demo (1 noisy tenant at 10× limit); previously verified with **`196/196` k6 checks passing**.
 - `loadtest/gateway-overhead.js` — 50 req/s constant-arrival-rate benchmark targeting `p95 < 10ms` on `mock-only` (**pending live execution**: run `k6 run loadtest/gateway-overhead.js` against a live gateway instance).
 - Incident simulators (`sim-provider-outage.js`, `sim-rate-limit-storm.js`, `sim-cache-problem.js`, `sim-latency-spike.js`) — committed for live chaos demos against running services.
+
+---
+
+## 4. CI & Automated Test Verification
+
+- **Backend (`server/`):** `122` unit, contract (`25/25` OpenAPI route checks), security, and evaluation tests plus Testcontainers suites (`RateLimiterRedisIntegrationTest`, `SemanticCachePostgresIntegrationTest`, `IncidentAnalyzerPostgresIntegrationTest`, `GatewayFullStackE2ETest`) executed in `server-ci`.
+- **Frontend (`client/`):** ESLint, strict TypeScript typecheck, Vitest component suite, and Vite production build executed in `client-ci`.
